@@ -12,10 +12,17 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # This repository uses Git's SHA-256 object format, which
+      # actions/checkout cannot fetch ("couldn't find remote ref <sha256>"),
+      # so check out with plain git. GITHUB_REF is refs/pull/N/merge for pull
+      # requests and refs/heads/<branch> for pushes.
+      - name: Checkout (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
 
       - name: ShellCheck
         run: |
