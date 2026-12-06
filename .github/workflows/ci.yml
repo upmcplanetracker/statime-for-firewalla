@@ -24,8 +24,12 @@ jobs:
           git checkout -q FETCH_HEAD
           git log -1 --oneline
 
+      # Pinned: the runner image's apt shellcheck is older and uses different
+      # check codes (e.g. SC2317 instead of SC2329) than the directives here.
       - name: ShellCheck
         run: |
+          pip install --user --quiet shellcheck-py==0.11.0.1
+          export PATH="$HOME/.local/bin:$PATH"
           shellcheck --version
           shellcheck -x install_and_enforce_statime.sh
           shellcheck tests/*.sh
