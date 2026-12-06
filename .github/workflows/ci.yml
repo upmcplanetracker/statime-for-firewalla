@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck -x install_and_enforce_statime.sh
+          shellcheck tests/*.sh
+
+      - name: Unit tests
+        run: tests/run-tests.sh
+
+      - name: Flow tests (switch-over, fresh install, maintenance)
+        run: tests/run-flow-tests.sh
