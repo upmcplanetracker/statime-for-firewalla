@@ -1,0 +1,12 @@
+d93a33f76bd06f9fba69457e8aa76e8e166a592f384a771f464553e1ebd658a2 *ntpd-rs-2.0.0~alpha.20261113-1.aarch64.rpm
+fe6fa949444dd4320054e5ad61ad4c243481cd71080310a70889372ef0f5d7e6 *ntpd-rs-2.0.0~alpha.20261113-1.armv7.rpm
+9018f18c52f8eacb4ee69f68de81887ccbdd8cf4ebc317e5bb9aae1c6bb1043c *ntpd-rs-2.0.0~alpha.20261113-1.i686.rpm
+85964cb925a807ad76ddfbf1d959c4e5622a1c57df2f53116f097a04823f0d59 *ntpd-rs-2.0.0~alpha.20261113-1.x86_64.rpm
+4acf3a9328989eef451b236f8333cbb287e336ff58edc70c734d61d7e6a83410 *ntpd-rs_2.0.0~alpha.20261113-1_amd64.deb
+65ddf6773dbebee04cf226f2c5fcc4a33fdb41442a48f9eca1a39b033c846388 *ntpd-rs_2.0.0~alpha.20261113-1_arm64.deb
+00a372f52c46cb50f4faee801b83a08767f3e6a9b5f8e35de46f8a9897fc0e56 *ntpd-rs_2.0.0~alpha.20261113-1_armhf.deb
+aacc91e52311d8fd5d6e2e447989a1602d181db4f33523dbd639c2f3c371cf72 *ntpd-rs_2.0.0~alpha.20261113-1_i386.deb
+bd0b1b32ffab52e0530e0b3d80daceffd96845b4e3ea3af6d2ad0fabd16fc355 *ntpd-rs_dbg_2.0.0-alpha.20261113-aarch64-unknown-linux-gnu.tar.gz
+9b4bd0cc5ca822f5c942c0ec36c2a051bf867f851ac86afced782f6aadfea7ff *ntpd-rs_dbg_2.0.0-alpha.20261113-armv7-unknown-linux-gnueabihf.tar.gz
+06f9fcb086e7981b86ae0665ecbb39828d4fec41607ba4a1326b38ec75ee07d7 *ntpd-rs_dbg_2.0.0-alpha.20261113-i686-unknown-linux-gnu.tar.gz
+2e0b3913623bb473725dec708559b1344ee77b0dffcbe231551b1e74d82051a0 *ntpd-rs_dbg_2.0.0-alpha.20261113-x86_64-unknown-linux-gnu.tar.gz

@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      # This repository uses Git's SHA-256 object format, which
+      # actions/checkout cannot fetch ("couldn't find remote ref <sha256>"),
+      # so check out with plain git. GITHUB_REF is refs/pull/N/merge for pull
+      # requests and refs/heads/<branch> for pushes.
+      - name: Checkout (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+
+      # Pinned: the runner image's apt shellcheck is older and uses different
+      # check codes (e.g. SC2317 instead of SC2329) than the directives here.
+      - name: ShellCheck
+        run: |
+          pip install --user --quiet shellcheck-py==0.11.0.1
+          export PATH="$HOME/.local/bin:$PATH"
+          shellcheck --version
+          shellcheck -x install_and_enforce_statime.sh
+          shellcheck tests/*.sh
+
+      - name: Unit tests
+        run: tests/run-tests.sh
+
+      - name: Flow tests (switch-over, fresh install, maintenance)
+        run: tests/run-flow-tests.sh
