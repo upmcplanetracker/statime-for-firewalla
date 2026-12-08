@@ -54,6 +54,38 @@ upstream) as a single `post_main.d` script that handles every starting state:
 7. **Testable**: the script only runs `main` when executed, so tests can source
    it and exercise the pure functions; CI runs shellcheck and the tests.
 
+## Boundary hardening (2026-12-08)
+
+Audit of every external boundary (env files, `/etc/hosts`, `statime.toml`,
+systemd drop-ins, apt/dpkg, downloads, iptables, `statime` CLI, lock/state
+files, `post_main.d` hooks) for unexpected input, partial writes and
+interrupted runs. Same fixes as ntpd-rs-nts-for-firewalla PR #9, plus the
+switch-over specifics:
+
+8. **Every package change goes through Firewalla's `apt-get.sh`**, never plain
+   `apt-get`/`dpkg` (the wrapper also installs into the underlay on RAM-overlay
+   boxes and runs `dpkg --configure -a` first). `FIREWALLA_HOME` is passed
+   explicitly because `sudo` clears it; no plain-apt fallback. Read-only
+   `dpkg-query`/`dpkg-deb` stay.
+9. **Atomic writes** (temp file + rename) for every file; **restart-pending
+   marker** and `NeedDaemonReload` so a run that dies after writing config still
+   restarts statime; previous `statime.toml` restored if a new one won't start.
+10. **Parked hooks**: the ntpd-rs hook is disabled right before the switch-over
+    transaction (recorded in `statime-parked-ntpd-rs-hooks`) and put back if
+    statime ends up not installed -- so a transaction cut off by power loss
+    can't make the old hook reinstall ntpd-rs (removing statime), and a failed
+    one leaves ntpd-rs enforced.
+11. **Strict parsing**: hosts markers must pair up (else the file is left
+    alone); IPs validated; duplicates refused (dropped during migration);
+    CRLF refused (tolerated during migration).
+12. **`--fix`** edits only inside `STATIME_NTS_SERVERS=( )`, cuts a dead entry
+    out of a shared line, and verifies the result by re-sourcing it.
+13. **Intercept chain** replaced in one `iptables-restore --noflush`; all
+    iptables calls use `-w`. **Rollback** runs every step (hook first, rules
+    before the daemon stops) and reports failures; only our drop-in is removed.
+14. Timeouts on downloads and `statime` CLI; locks held only while changing
+    things; queued runs exit after a rollback; log rotation.
+
 ## Out of scope
 
 - Building statime from source on the Firewalla.

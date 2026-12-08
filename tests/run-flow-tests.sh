@@ -50,6 +50,7 @@ EOF
     printf 'Package: ntp ntpdate systemd-timesyncd chrony ntpsec\nPin: release *\nPin-Priority: -1\n' \
         > "$ROOT/etc/apt/preferences.d/block-ntp"
     mkdir -p "$ROOT/systemd/ntpd-rs.service.d"
+    printf '[Service]\nRestart=on-failure\n' > "$ROOT/systemd/ntpd-rs.service.d/override.conf"
     echo "https://example/ntpd-rs_1.9.0-1_amd64.deb" > "$ROOT/config/ntpd-rs-installed-url"
     echo "NTPD_RS_INTERCEPT" > "$ROOT/legacy-chain"
 }
@@ -72,6 +73,8 @@ run_enforce() {
         SYSTEMD_DIR="$ROOT/systemd"
         STATE_DIR="$ROOT/state"
         RESTART_COUNTER_FILE="$ROOT/state/restart_counter"
+        PENDING_RESTART_FILE="$ROOT/state/restart_pending"
+        PARKED_HOOKS_FILE="$CONFIG_HOME/statime-parked-ntpd-rs-hooks"
         LOG_FILE="$ROOT/log/installer.log"
         TMP_BASE="$ROOT/tmp"
         LEGACY_ENV_FILES=("$CONFIG_HOME/ntpd-rs.env")
@@ -105,6 +108,13 @@ run_enforce() {
             local arg
             case " $* " in
                 *" install "*)
+                    [ ! -f "$ROOT/aptfail" ] || return 1
+                    # Power loss mid-transaction: ntpd-rs already removed,
+                    # statime not configured yet.
+                    if [ -f "$ROOT/aptcut" ]; then
+                        sed -i '/^ntpd-rs$/d' "$ROOT/installed"
+                        return 1
+                    fi
                     for arg in "$@"; do
                         if [ "$arg" = "ntpd-rs-" ]; then
                             sed -i '/^ntpd-rs$/d' "$ROOT/installed"
@@ -114,8 +124,16 @@ run_enforce() {
                     ;;
             esac
         }
-        fake_systemctl() { rec "systemctl $*"; [ "$1" != "is-active" ] || [ -f "$ROOT/active" ]; }
+        fake_systemctl() {
+            rec "systemctl $*"
+            case "$1" in
+                is-active) [ -f "$ROOT/active" ] ;;
+                restart) [ ! -f "$ROOT/fail-restart" ] ;;
+                *) return 0 ;;
+            esac
+        }
         fake_iptables() {
+            [ "$1" != "-w" ] || shift 2   # the xtables lock wait
             rec "iptables $*"
             case "$*" in
                 "-t nat -S NTPD_RS_INTERCEPT") [ -f "$ROOT/legacy-chain" ] ;;
@@ -124,9 +142,16 @@ run_enforce() {
             esac
             return 0
         }
+        # Records the rules a chain is rebuilt with, one call line per rule.
+        fake_restore() {
+            local line
+            while IFS= read -r line; do rec "iptables-restore $line"; done
+        }
         SYSTEMCTL=fake_systemctl
         IPTABLES=fake_iptables
         IP6TABLES=fake_iptables
+        IPTABLES_RESTORE=fake_restore
+        IP6TABLES_RESTORE=fake_restore
         discover_network() {
             LAN_IFACES=(br0); LAN_V4_ADDRS=(192.168.1.1); LAN_V6_TARGET=()
         }
@@ -157,9 +182,18 @@ check "pinned IP from migrated env" grep -qE '^162\.159\.200\.1 +time\.cloudflar
 check_not "old apt pin removed" test -e "$ROOT/etc/apt/preferences.d/block-ntp"
 check "new apt pin blocks ntpd-rs" grep -q '^Package: ntpd-rs ' "$ROOT/etc/apt/preferences.d/statime-block-ntp"
 check_not "ntpd-rs unit override removed" test -e "$ROOT/systemd/ntpd-rs.service.d"
+rm -rf "$ROOT"
+
+echo "== switch-over keeps a user's own ntpd-rs drop-in"
+setup_sandbox "ntpd-rs" ok
+add_ntpd_rs_leftovers
+printf '[Service]\nNice=5\n' > "$ROOT/systemd/ntpd-rs.service.d/local.conf"
+rc="$(run_enforce)"
+check_not "script's override.conf removed" test -e "$ROOT/systemd/ntpd-rs.service.d/override.conf"
+check "user's local.conf kept" test -f "$ROOT/systemd/ntpd-rs.service.d/local.conf"
 check "statime unit override written" grep -q '^Restart=on-failure$' "$ROOT/systemd/statime.service.d/override.conf"
 check_not "legacy NAT chain removed" test -e "$ROOT/legacy-chain"
-check "STATIME_INTERCEPT redirect added" called 'iptables -t nat -A STATIME_INTERCEPT -i br0 -p udp --dport 123 -j REDIRECT --to-ports 123'
+check "STATIME_INTERCEPT rebuilt in one iptables-restore transaction" called 'iptables-restore -A STATIME_INTERCEPT -i br0 -p udp --dport 123 -j REDIRECT --to-ports 123'
 check "ntpd-rs masked" called 'systemctl mask ntpd-rs.service'
 check "statime (re)started" called 'systemctl restart statime'
 check_not "ntpd-rs installed-url file removed" test -e "$ROOT/config/ntpd-rs-installed-url"
@@ -169,9 +203,12 @@ else
     fail "statime.toml written and valid" "$out"
 fi
 check "statime.toml has the migrated pool" grep -q '^address = "srv.sectime.org."$' "$ROOT/etc/statime/statime.toml"
-hook_line="$(grep -n 'install_and_enforce_ntpd-rs' "$ROOT/log/installer.log" | head -n1 | cut -d: -f1)"
-apt_line="$(grep -n 'statime 2.0.0~alpha.20261204-1 installed' "$ROOT/log/installer.log" | head -n1 | cut -d: -f1)"
-check "hook disabled only after statime was installed" [ -n "$hook_line" ] && [ -n "$apt_line" ] && [ "$apt_line" -lt "$hook_line" ]
+hook_line="$(grep -n 'Disabled the ntpd-rs hook' "$ROOT/log/installer.log" | head -n1 | cut -d: -f1)"
+dl_line="$(grep -n 'Downloading statime' "$ROOT/log/installer.log" | head -n1 | cut -d: -f1)"
+apt_line="$(grep -n 'Install attempt 1/3' "$ROOT/log/installer.log" | head -n1 | cut -d: -f1)"
+check "hook parked after the download, before the apt transaction" \
+    eval '[ -n "$hook_line" ] && [ "$dl_line" -lt "$hook_line" ] && [ "$hook_line" -lt "$apt_line" ]'
+check_not "parked-hooks record cleared once statime is installed" test -e "$ROOT/config/statime-parked-ntpd-rs-hooks"
 rm -rf "$ROOT"
 
 echo "== switch-over postponed when the statime package is unavailable"
@@ -222,7 +259,7 @@ check "config applied" test -f "$ROOT/etc/statime/statime.toml"
 rc="$(run_enforce)"
 check "second run exits 0" [ "$rc" = 0 ]
 check_not "unchanged config does not restart statime" called 'systemctl restart statime'
-check "intercept rules re-applied" called 'iptables -t nat -A STATIME_INTERCEPT'
+check "intercept rules re-applied" called 'iptables-restore -A STATIME_INTERCEPT'
 rm -rf "$ROOT"
 
 echo "== stray ntpd-rs hook re-enabled while statime is installed"
@@ -232,6 +269,77 @@ printf '#!/bin/bash\n' > "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.s
 rc="$(run_enforce)"
 check "exits 0" [ "$rc" = 0 ]
 check "hook disabled again" test -f "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled"
+rm -rf "$ROOT"
+
+echo "== switch-over: apt transaction fails"
+setup_sandbox "ntpd-rs" ok
+add_ntpd_rs_leftovers
+touch "$ROOT/aptfail"
+rc="$(run_enforce)"
+check "exits 0 (boot must not fail)" [ "$rc" = 0 ]
+check "ntpd-rs still installed" grep -qx ntpd-rs "$ROOT/installed"
+check "old hook re-enabled after the failed transaction" test -f "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh"
+check_not "no .disabled copy left" test -e "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled"
+check_not "parked-hooks record cleared" test -e "$ROOT/config/statime-parked-ntpd-rs-hooks"
+check "ntpd-rs hosts block untouched" grep -q '^# BEGIN NTPD-RS HOSTS$' "$ROOT/etc/hosts"
+rm -rf "$ROOT"
+
+echo "== switch-over cut off mid-transaction (ntpd-rs removed, statime not installed)"
+setup_sandbox "ntpd-rs" ok
+add_ntpd_rs_leftovers
+touch "$ROOT/aptcut"
+rc="$(run_enforce)"
+check "exits non-zero (no time daemon left)" [ "$rc" != 0 ]
+check "old hook re-enabled, so ntpd-rs reinstalls itself at the next boot" \
+    test -f "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh"
+rm -f "$ROOT/aptcut"
+rc="$(run_enforce)"
+check "next run (fresh state) installs statime" grep -qx statime "$ROOT/installed"
+check "and disables the hook for good" test -f "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled"
+rm -rf "$ROOT"
+
+echo "== hooks parked by an interrupted run, download fails on the next run"
+setup_sandbox "ntpd-rs" fail
+add_ntpd_rs_leftovers
+mv "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh" "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled"
+mkdir -p "$ROOT/elsewhere"
+touch "$ROOT/elsewhere/install_and_enforce_ntpd-rs.sh.disabled"
+printf '%s\n%s\n' "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh" \
+    "$ROOT/elsewhere/install_and_enforce_ntpd-rs.sh" > "$ROOT/config/statime-parked-ntpd-rs-hooks"
+rc="$(run_enforce)"
+check "exits 0" [ "$rc" = 0 ]
+check "parked hook re-enabled" test -f "$ROOT/config/post_main.d/install_and_enforce_ntpd-rs.sh"
+check "record line outside post_main.d ignored" test -f "$ROOT/elsewhere/install_and_enforce_ntpd-rs.sh.disabled"
+check_not "record cleared" test -e "$ROOT/config/statime-parked-ntpd-rs-hooks"
+rm -rf "$ROOT"
+
+echo "== restart pending from an interrupted run"
+setup_sandbox "statime" ok
+"$SCRIPT" --print-default-env > "$ROOT/config/statime.env"
+touch "$ROOT/active"
+rc="$(run_enforce)"
+: > "$ROOT/calls"
+touch "$ROOT/state/restart_pending"
+rc="$(run_enforce)"
+check "marker forces a restart although nothing changed" called 'systemctl restart statime'
+check_not "marker cleared after the restart" test -e "$ROOT/state/restart_pending"
+: > "$ROOT/calls"
+rc="$(run_enforce)"
+check_not "no marker, no change: no restart" called 'systemctl restart statime'
+rm -rf "$ROOT"
+
+echo "== new config that won't start"
+setup_sandbox "statime" ok
+"$SCRIPT" --print-default-env > "$ROOT/config/statime.env"
+touch "$ROOT/active"
+rc="$(run_enforce)"
+good="$(cat "$ROOT/etc/statime/statime.toml")"
+sed -i 's/"time.cloudflare.com:162.159.200.1"/"time.cloudflare.com:162.159.200.2"/' "$ROOT/config/statime.env"
+sed -i 's/^\(  "ntppool1.time.nl:94.198.159.15"\)$/\1\n  "extra.example.org"/' "$ROOT/config/statime.env"
+touch "$ROOT/fail-restart"
+rc="$(run_enforce)"
+check "exits non-zero" [ "$rc" != 0 ]
+check "previous statime.toml restored" eval '[ "$good" = "$(cat "$ROOT/etc/statime/statime.toml")" ]'
 rm -rf "$ROOT"
 
 echo

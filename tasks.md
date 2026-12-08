@@ -16,5 +16,8 @@
 - [x] `statime.env` generated from the script
 - [x] Tests (`tests/run-tests.sh`) + shellcheck + GitHub Actions CI
 - [x] README: install, switch-over, maintenance, rollback (to OS or back to ntpd-rs)
+- [x] Boundary hardening (plan.md items 8-14): apt-get.sh-only package changes, atomic writes,
+      restart tracking, config restore, parked hooks, strict parsing, safe `--fix`, atomic
+      intercept chain, best-effort rollback, timeouts, lock scope; tests for each
 - [ ] On the Firewalla, once upstream publishes 2.0.0-alpha.20261204: run interactively, check `statime status`, intercept rules, reboot test
 - [ ] Fill in `STATIME_DEB_SHA256` reference hashes in `statime.env` comments after the release is published

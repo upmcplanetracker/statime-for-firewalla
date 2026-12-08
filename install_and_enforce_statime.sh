@@ -35,6 +35,7 @@ set -euo pipefail
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
+CANONICAL_NAME="install_and_enforce_statime.sh"
 
 # Firewalla reverts changes to the base OS (including /etc) at every reboot;
 # only /home/pi and packages installed via apt-get.sh persist. Anything the
@@ -43,7 +44,11 @@ CONFIG_HOME="/home/pi/.firewalla/config"
 ENV_FILE="${CONFIG_HOME}/statime.env"
 INSTALLED_URL_FILE="${CONFIG_HOME}/statime-installed-url"
 POST_MAIN_DIR="${CONFIG_HOME}/post_main.d"
-APT_GET_WRAPPER="/home/pi/firewalla/scripts/apt-get.sh"
+# ntpd-rs hooks disabled for a switch-over transaction that hasn't finished yet
+# (see park_legacy_hooks). Under CONFIG_HOME so it survives a reboot.
+PARKED_HOOKS_FILE="${CONFIG_HOME}/statime-parked-ntpd-rs-hooks"
+FIREWALLA_HOME_DIR="/home/pi/firewalla"
+APT_GET_WRAPPER="${FIREWALLA_HOME_DIR}/scripts/apt-get.sh"
 
 HOSTS_FILE="/etc/hosts"
 STATIME_CONFIG_DIR="/etc/statime"
@@ -53,9 +58,14 @@ SYSTEMD_DIR="/etc/systemd/system"
 # Not /var/lib/statime: that is the statime system user's home directory.
 STATE_DIR="/var/lib/statime-installer"
 RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
+# Exists while a config change has been written but statime not yet restarted
+# on it, so a run that dies in between still restarts it next time.
+PENDING_RESTART_FILE="${STATE_DIR}/restart_pending"
 LOCK_FILE="${STATE_DIR}/installer.lock"
 LOG_DIR="/log"
 LOG_FILE="${LOG_DIR}/statime-installer.log"
+# The log is moved to ${LOG_FILE}.1 once it grows past this, so it can't fill /log.
+LOG_MAX_BYTES=1048576
 TMP_BASE="/tmp"
 
 STATIME_SERVICE="statime"
@@ -64,7 +74,19 @@ STATIME_PACKAGE="statime"
 SYSTEMCTL="/usr/bin/systemctl"
 IPTABLES="/sbin/iptables"
 IP6TABLES="/sbin/ip6tables"
+IPTABLES_RESTORE="/sbin/iptables-restore"
+IP6TABLES_RESTORE="/sbin/ip6tables-restore"
 IP="/sbin/ip"
+
+# Firewalla rebuilds its firewall while its services restart -- exactly when
+# post_main.d runs -- so wait for the xtables lock instead of failing at once.
+IPT_WAIT_SECONDS=30
+# How long a run waits for another run (of this or the ntpd-rs script) to finish.
+LOCK_WAIT_SECONDS=900
+# Upper bound for one package download, so a stalled transfer can't hang a run.
+DOWNLOAD_MAX_TIME=300
+# Upper bound for one `statime` CLI call (a hung daemon must not hang the script).
+CTL_TIMEOUT=15
 
 NAT_CHAIN="STATIME_INTERCEPT"
 HOSTS_BEGIN="# BEGIN STATIME HOSTS"
@@ -136,6 +158,9 @@ WORK_DIR=""
 INSTALL_STATE=""          # switch-over | fresh | maintain (set by detect_install_state)
 CONFIG_CHANGED=0          # set by apply_* when a file the daemon reads changed
 WRITE_CHANGED=0           # set by write_if_changed
+MARK_RESTART=0            # 1: write_if_changed records a pending restart first
+PREV_STATIME_CONFIG=""    # copy of statime.toml from before this run changed it
+TMP_FILES=()              # temp files next to their targets; removed on exit
 LAN_IFACES=()             # interfaces we serve + intercept on
 LAN_V4_ADDRS=()           # every IPv4 address on those interfaces
 declare -A LAN_V6_TARGET  # iface -> IPv6 address we listen on / DNAT to
@@ -155,12 +180,24 @@ die() {
 }
 
 cleanup() {
-    local exit_code=$?
+    local exit_code=$? f
+    for f in "${TMP_FILES[@]}"; do
+        rm -f -- "$f"
+    done
     if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf -- "$WORK_DIR"
     fi
     if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne "$EXIT_SOURCES_NEED_FIX" ]; then
         log "Script exited with error code ${exit_code}."
+    fi
+}
+
+# Keeps the log from growing without bound on Firewalla's small /log partition.
+rotate_log() {
+    local size
+    size="$(stat -c '%s' "$LOG_FILE" 2>/dev/null || echo 0)"
+    if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt "$LOG_MAX_BYTES" ]; then
+        mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
     fi
 }
 
@@ -188,10 +225,13 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
                     fixing. Changes nothing.
   --verify-sources --fix
                     Same check, then back up ${ENV_FILE}, replace stale IPs, comment out
-                    dead servers, and apply the result (like --update-config). Pools are
-                    never edited.
-  --rollback        Emergency revert: stop statime, remove intercept rules, hosts pins and
-                    apt pin, restore systemd-timesyncd, and disable this script in post_main.d.
+                    dead servers, and apply the result (like --update-config). Only entries
+                    in STATIME_NTS_SERVERS are edited, never pools; the file is left alone
+                    if the edit doesn't come out as expected. Exits ${EXIT_SOURCES_NEED_FIX} if anything is
+                    left to fix by hand.
+  --rollback        Emergency revert: disable this script in post_main.d, remove intercept
+                    rules, stop statime, remove hosts pins and apt pin, restore
+                    systemd-timesyncd. Every step is tried; exits 1 if any failed.
   --print-default-env
                     Print a default statime.env to stdout (changes nothing).
   -h, --help        Show this help.
@@ -204,26 +244,101 @@ EOF
 }
 
 # ─────────────────── SMALL HELPERS ──────────────────────
-# Write $2 (a temp file) to $1 only if the content differs. Sets WRITE_CHANGED.
+mark_restart_pending() {
+    : > "$PENDING_RESTART_FILE"
+}
+
+# Replaces $1 with the content of $2 (a temp file) if the content differs.
+# Sets WRITE_CHANGED. The new content goes to a temp file in the target's own
+# directory and is renamed over the target, so a kill, power loss or full disk
+# never leaves a truncated /etc/hosts, statime.toml or env file behind. A
+# symlinked target is resolved; the existing owner is kept. When MARK_RESTART
+# is 1, the restart-pending marker is written before the target changes.
+# Checks every step itself (no reliance on set -e, which is off when this runs
+# inside an `if`) and returns 1, target untouched, on failure.
 write_if_changed() {
-    local target="$1" tmp="$2" mode="$3"
+    local target="$1" src="$2" mode="$3" dir new
     WRITE_CHANGED=0
-    if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+    mkdir -p -- "$(dirname -- "$target")" || return 1
+    target="$(readlink -f -- "$target")" || return 1
+    if [ -f "$target" ] && cmp -s -- "$src" "$target"; then
         return 0
     fi
-    mkdir -p "$(dirname "$target")"
-    cat "$tmp" > "$target"
-    chmod "$mode" "$target"
+    dir="$(dirname -- "$target")"
+    if ! new="$(mktemp "${dir}/.$(basename -- "$target").XXXXXX")"; then
+        log "ERROR: cannot create a temp file in ${dir}."
+        return 1
+    fi
+    TMP_FILES+=("$new")
+    if ! cat -- "$src" > "$new" || ! chmod "$mode" "$new"; then
+        rm -f -- "$new"
+        log "ERROR: could not write ${target} (disk full?); it was left unchanged."
+        return 1
+    fi
+    if [ -e "$target" ]; then
+        chown --reference="$target" "$new" 2>/dev/null || true
+    fi
+    sync -- "$new" 2>/dev/null || true
+    if [ "$MARK_RESTART" -eq 1 ]; then
+        mark_restart_pending || return 1
+    fi
+    if ! mv -fT -- "$new" "$target"; then
+        # rename(2) fails on a bind-mounted file; an in-place write is the only option.
+        rm -f -- "$new"
+        log "WARNING: could not replace ${target} atomically; writing it in place."
+        cat -- "$src" > "$target" && chmod "$mode" "$target" || return 1
+    fi
     WRITE_CHANGED=1
 }
 
 ensure_work_dir() {
     if [ -z "$WORK_DIR" ]; then
-        WORK_DIR="$(mktemp -d "${TMP_BASE}/statime-installer.XXXXXX")"
+        WORK_DIR="$(mktemp -d "${TMP_BASE}/statime-installer.XXXXXX")" \
+            || die "Cannot create a work directory in ${TMP_BASE}."
         # Readable by apt's _apt sandbox user when installing a local .deb.
         chmod 755 "$WORK_DIR"
     fi
 }
+
+# iptables/ip6tables with the xtables lock wait. Without -w a rule change fails
+# immediately whenever Firewalla is rebuilding its own rules.
+ipt() {
+    local tool="$1"
+    shift
+    "$tool" -w "$IPT_WAIT_SECONDS" "$@"
+}
+
+is_ipv4() {
+    local octet
+    local -a octets
+    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r -a octets <<<"$1"
+    for octet in "${octets[@]}"; do
+        [ "$((10#$octet))" -le 255 ] || return 1
+    done
+}
+
+is_ipv6() {
+    local a="$1" group n=0
+    local -a groups
+    [[ "$a" =~ ^[0-9A-Fa-f:]+$ && "$a" == *:*:* ]] || return 1
+    [[ "$a" != *:::* ]] || return 1
+    [[ "$a" != :* || "$a" == ::* ]] || return 1
+    [[ "$a" != *: || "$a" == *:: ]] || return 1
+    IFS=: read -r -a groups <<<"$a"
+    for group in "${groups[@]}"; do
+        [ -n "$group" ] || continue
+        [ "${#group}" -le 4 ] || return 1
+        n=$((n + 1))
+    done
+    if [[ "$a" == *::* ]]; then
+        [[ "${a/::/}" != *::* ]] && [ "$n" -le 7 ]   # "::" at most once
+    else
+        [ "$n" -eq 8 ]
+    fi
+}
+
+is_ip() { is_ipv4 "$1" || is_ipv6 "$1"; }
 
 # dpkg status of a package: "installed", "config-files" (removed, config left),
 # or "" (not known to dpkg / anything else).
@@ -262,12 +377,22 @@ statime_ctl_bin() {
     fi
 }
 
+# Every package change goes through Firewalla's apt-get.sh, never plain
+# apt-get or dpkg: on boxes whose root is a RAM overlay, the wrapper also
+# applies the change to the underlying disk (overlayroot-chroot), and it
+# repairs an interrupted dpkg run (`dpkg --configure -a`) before each call.
+# It finds out which kind of box this is from ${FIREWALLA_HOME}/platform, and
+# `sudo` (this script re-runs itself with it) clears FIREWALLA_HOME -- without
+# it, a package would land only in the overlay and vanish at reboot. Plain
+# apt-get is never used as a fallback for the same reason. Read-only queries
+# (dpkg-query, dpkg-deb, dpkg --print-architecture) don't need the wrapper.
 run_apt() {
-    if [ -x "$APT_GET_WRAPPER" ]; then
-        DEBIAN_FRONTEND=noninteractive "$APT_GET_WRAPPER" "$@"
-    else
-        DEBIAN_FRONTEND=noninteractive apt-get "$@"
+    if [ ! -x "$APT_GET_WRAPPER" ]; then
+        log "ERROR: ${APT_GET_WRAPPER} not found; refusing to change packages with plain apt-get (changes would not survive a reboot)."
+        return 1
     fi
+    FIREWALLA_HOME="${FIREWALLA_HOME:-$FIREWALLA_HOME_DIR}" DEBIAN_FRONTEND=noninteractive \
+        "$APT_GET_WRAPPER" "$@"
 }
 
 # ─────────────────── ENV FILE: PARSING ──────────────────────
@@ -294,7 +419,9 @@ parse_server_entry() {
     [[ "$entry" == *:* ]] && SERVER_IP="${entry#*:}"
     [[ "$SERVER_HOST" =~ $HOSTNAME_RE ]] || return 1
     if [[ "$entry" == *:* ]]; then
-        [[ "$SERVER_IP" =~ ^[0-9A-Fa-f.:]+$ ]] || return 1
+        # glibc silently skips a bad address in /etc/hosts, which would quietly
+        # turn the pin into a DNS lookup; reject it here instead.
+        is_ip "$SERVER_IP" || return 1
     fi
     return 0
 }
@@ -343,7 +470,14 @@ check_root_owned_file() {
 
 load_env() {
     ensure_env_file
+    # Check (and later rewrite) the real file, not a symlink pointing at it.
+    ENV_FILE="$(readlink -f -- "$ENV_FILE")"
     check_root_owned_file "$ENV_FILE"
+    # A file saved with Windows line endings puts a carriage return into every
+    # value, which fails below with a confusing "malformed entry" message.
+    if grep -q $'\r' "$ENV_FILE"; then
+        die "$ENV_FILE has Windows (CRLF) line endings. Fix with: sudo sed -i 's/\\r\$//' $ENV_FILE"
+    fi
 
     # shellcheck source=statime.env
     source "$ENV_FILE"
@@ -356,13 +490,22 @@ load_env() {
     fi
 
     local entry
+    local -A seen_hosts=() seen_pools=()
     for entry in "${STATIME_NTS_SERVERS[@]}"; do
         parse_server_entry "$entry" \
-            || die "Malformed STATIME_NTS_SERVERS entry '$entry' (expected hostname:ip or hostname)."
+            || die "Malformed STATIME_NTS_SERVERS entry '$entry' (expected hostname:ip or hostname, with a valid IPv4/IPv6 address)."
+        # Two entries for one name would pin conflicting addresses and count
+        # the same server twice.
+        [ -z "${seen_hosts[$SERVER_HOST]:-}" ] \
+            || die "STATIME_NTS_SERVERS lists ${SERVER_HOST} more than once; keep one entry."
+        seen_hosts[$SERVER_HOST]=1
     done
     for entry in "${STATIME_NTS_POOLS[@]}"; do
         parse_pool_entry "$entry" \
             || die "Malformed STATIME_NTS_POOLS entry '$entry' (expected address[:count[:srv|nosrv]], count 1-${MAX_POOL_COUNT})."
+        [ -z "${seen_pools[${POOL_ADDR%.}]:-}" ] \
+            || die "STATIME_NTS_POOLS lists ${POOL_ADDR%.} more than once; keep one entry."
+        seen_pools[${POOL_ADDR%.}]=1
     done
 
     : "${STATIME_OBSERVATION_PATH:=$DEFAULT_OBSERVATION_PATH}"
@@ -374,7 +517,7 @@ load_env() {
     : "${STATIME_DEB_SHA256:=}"
     : "${STATIME_RELEASE_BASE_URL:=$DEFAULT_RELEASE_BASE_URL}"
     : "${STATIME_VERIFY_RESOLVER:=$DEFAULT_VERIFY_RESOLVER}"
-    [[ "$STATIME_VERIFY_RESOLVER" =~ ^[0-9A-Fa-f.:]+$ ]] \
+    is_ip "$STATIME_VERIFY_RESOLVER" \
         || die "STATIME_VERIFY_RESOLVER must be an IP address (got '$STATIME_VERIFY_RESOLVER')."
     [[ "$STATIME_RELEASE_BASE_URL" =~ ^https://[^[:space:]]+[^/]$ ]] \
         || die "STATIME_RELEASE_BASE_URL must be an https:// URL without a trailing slash (got '$STATIME_RELEASE_BASE_URL')."
@@ -408,8 +551,8 @@ render_env_file() {
 # (Package settings are applied by the next normal run or reboot, not by --update-config.)
 #
 # This file is sourced directly by a root-running script, so it must be owned
-# by root and must not be group- or world-writable (chmod 644 or 600). The
-# script refuses to run otherwise.
+# by root and must not be group- or world-writable (chmod 644 or 600), and use
+# Unix (LF) line endings. The script refuses to run otherwise.
 #
 # --update-config regenerates /etc/hosts (the pinned IP block),
 # /etc/statime/statime.toml and the NTP intercept rules from what's defined
@@ -432,7 +575,8 @@ EOF
 #                 hostname side of the /etc/hosts pin.
 #   ip_address -> used as the IP side of the /etc/hosts pin, so the NTS
 #                 handshake connects to a known-good IP instead of depending
-#                 on the box's own DNS resolver.
+#                 on the box's own DNS resolver. Must be a valid IPv4 or IPv6
+#                 address.
 #
 # Leave off ":ip_address" for names that should NOT be pinned -- e.g. names
 # that hand out a different, nearby server per lookup (geo-DNS), such as
@@ -441,7 +585,9 @@ EOF
 # To add a server: add a new "hostname:ip" line inside the parentheses.
 # To remove a server: delete its line.
 # To change a server's IP (e.g. it moved): edit the ip_address part.
+# List each hostname only once.
 # This list may be empty only if STATIME_NTS_POOLS below has an entry.
+# --verify-sources --fix edits only the entries inside these parentheses.
 # -----------------------------------------------------------------------------
 EOF
     echo "STATIME_NTS_SERVERS=("
@@ -556,36 +702,50 @@ find_legacy_env() {
 # subshell so none of its variables leak into this script; malformed entries
 # are skipped with a warning rather than carried over.
 read_legacy_env() {
-    local file="$1" kind value
+    local file="$1" kind value copy
+    local -A seen_hosts=() seen_pools=()
     check_root_owned_file "$file"
+    # Sourced from a copy without carriage returns: a file saved with Windows
+    # line endings doesn't parse otherwise.
+    ensure_work_dir
+    copy="${WORK_DIR}/legacy.env"
+    tr -d '\r' < "$file" > "$copy"
     ENV_OUT_SERVERS=()
     ENV_OUT_POOLS=()
     ENV_OUT_RESOLVER="$DEFAULT_VERIFY_RESOLVER"
     while IFS=$'\t' read -r kind value; do
         case "$kind" in
             S)
-                if parse_server_entry "$value"; then
-                    ENV_OUT_SERVERS+=("$value")
-                else
+                if ! parse_server_entry "$value"; then
                     log "WARNING: skipping malformed server '$value' from $file."
+                elif [ -n "${seen_hosts[$SERVER_HOST]:-}" ]; then
+                    # statime.env refuses duplicates; carrying one over would
+                    # stop every run after the migration.
+                    log "WARNING: skipping duplicate server '$value' from $file (kept the first ${SERVER_HOST} entry)."
+                else
+                    seen_hosts[$SERVER_HOST]=1
+                    ENV_OUT_SERVERS+=("$value")
                 fi
                 ;;
             P)
-                if parse_pool_entry "$value"; then
-                    ENV_OUT_POOLS+=("$value")
-                else
+                if ! parse_pool_entry "$value"; then
                     log "WARNING: skipping malformed pool '$value' from $file."
+                elif [ -n "${seen_pools[${POOL_ADDR%.}]:-}" ]; then
+                    log "WARNING: skipping duplicate pool '$value' from $file."
+                else
+                    seen_pools[${POOL_ADDR%.}]=1
+                    ENV_OUT_POOLS+=("$value")
                 fi
                 ;;
             R)
-                if [[ "$value" =~ ^[0-9A-Fa-f.:]+$ ]]; then
+                if is_ip "$value"; then
                     ENV_OUT_RESOLVER="$value"
                 fi
                 ;;
         esac
     done < <(
         # shellcheck disable=SC1090
-        source "$file" >/dev/null 2>&1 || exit 1
+        source "$copy" >/dev/null 2>&1 || exit 1
         for value in "${NTPD_RS_NTS_SERVERS[@]+"${NTPD_RS_NTS_SERVERS[@]}"}"; do
             printf 'S\t%s\n' "$value"
         done
@@ -622,9 +782,10 @@ ensure_env_file() {
         render_env_file > "$tmp"
         log "Created $ENV_FILE with the default NTS servers; edit it and run --update-config to change them."
     fi
-    mkdir -p "$CONFIG_HOME"
-    # Runs as root, so the new file is root-owned, as load_env requires.
-    install -m 644 "$tmp" "$ENV_FILE"
+    # Runs as root, so the new file is root-owned, as load_env requires. Written
+    # atomically: a half-written file would exist from then on and never be
+    # regenerated.
+    write_if_changed "$ENV_FILE" "$tmp" 644 || die "Could not write $ENV_FILE."
 }
 
 print_default_env() {
@@ -758,12 +919,16 @@ validate_url() {
     [[ "$1" =~ ^https://[^[:space:]]+\.deb$ ]] || die "Package URL must be an https:// link to a .deb (got '$1')."
 }
 
+# Bounded in total time (a stalled transfer would otherwise hold the run lock
+# forever) and https-only, redirects included.
 download_file() {
     local url="$1" dest="$2"
+    rm -f -- "$dest"
     if command -v curl &>/dev/null; then
-        curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 -o "$dest" "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 \
+            --connect-timeout 15 --max-time "$DOWNLOAD_MAX_TIME" -o "$dest" "$url"
     elif command -v wget &>/dev/null; then
-        wget -q --tries=3 --timeout=15 -O "$dest" "$url"
+        timeout "$DOWNLOAD_MAX_TIME" wget -q --https-only --tries=3 --timeout=15 -O "$dest" "$url"
     else
         log "ERROR: Neither curl nor wget is available."
         return 1
@@ -796,6 +961,13 @@ verify_package() {
         log "ERROR: statime ${version} is not 2.x."
         return 1
     fi
+    # The control fields above sit at the start of the archive, so a truncated
+    # download still passes them. Read the whole payload: without a SHA256 to
+    # check (custom URL) this is the only thing that catches it.
+    if ! dpkg-deb --fsys-tarfile "$deb" >/dev/null 2>&1; then
+        log "ERROR: the downloaded package is incomplete or corrupt."
+        return 1
+    fi
 
     actual="$(sha256sum "$deb" | awk '{print $1}')"
     if [ -n "$STATIME_DEB_SHA256" ]; then
@@ -824,9 +996,18 @@ verify_package() {
     log "Verified statime ${version} (sha256 ${actual})."
 }
 
+# Records which URL and version were installed, so later runs skip the download.
+# Line 1: URL, line 2: package version.
+record_installed() {
+    local url="$1" version="$2"
+    printf '%s\n%s\n' "$url" "$version" > "${WORK_DIR}/installed-url" \
+        && write_if_changed "$INSTALLED_URL_FILE" "${WORK_DIR}/installed-url" 644
+}
+
 # Downloads, verifies and installs. When ntpd-rs is installed it is removed in
 # the same apt transaction ("ntpd-rs-"), so a failed install leaves it running.
-# Returns non-zero (never exits) on failure.
+# Returns non-zero (never exits) on failure. Runs inside an `if`, where set -e
+# is off, so every step is checked explicitly.
 install_package() {
     local url="$1" deb attempt want_version
     local -a extra=()
@@ -838,15 +1019,20 @@ install_package() {
         log "ERROR: download failed (is this release published for $(dpkg --print-architecture)?)."
         return 1
     fi
-    chmod 644 "$deb"
+    chmod 644 "$deb" || return 1
     verify_package "$deb" "$url" || return 1
+    want_version="$(dpkg-deb -f "$deb" Version)" || return 1
 
     if pkg_present "$LEGACY_PACKAGE"; then
         log "ntpd-rs is installed; it will be removed in the same transaction."
         extra=("${LEGACY_PACKAGE}-")
+        # From here on ntpd-rs may be removed at any moment; its hook must not
+        # reinstall it at the next boot if this run is cut off mid-transaction.
+        park_legacy_hooks || return 1
     fi
 
-    want_version="$(dpkg-deb -f "$deb" Version)"
+    # An install cut off by power loss leaves dpkg half-done; apt-get.sh runs
+    # `dpkg --configure -a` before each attempt, which repairs it.
     for attempt in 1 2 3; do
         log "Install attempt ${attempt}/3..."
         # apt-get.sh can exit non-zero even when apt succeeded, so judge the
@@ -854,8 +1040,10 @@ install_package() {
         run_apt -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold \
             --allow-downgrades install "$deb" "${extra[@]}" || true
         if statime_installed && [ "$(installed_version)" = "$want_version" ]; then
-            echo "$url" > "$INSTALLED_URL_FILE"
             log "statime ${want_version} installed."
+            # Without the record the next run downloads and reinstalls again.
+            record_installed "$url" "$want_version" \
+                || log "WARNING: could not write ${INSTALLED_URL_FILE}; the next run will reinstall the package."
             return 0
         fi
         [ "$attempt" -lt 3 ] && sleep 10
@@ -864,15 +1052,28 @@ install_package() {
     return 1
 }
 
+# True if statime 2.x is installed from $1 and is still the version that was
+# installed from it (a package changed by hand since then is reinstalled).
+installed_from_url() {
+    local url="$1" current rec_url="" rec_version=""
+    current="$(installed_version)"
+    statime_installed && [[ "$current" == 2.* ]] || return 1
+    if [ -f "$INSTALLED_URL_FILE" ]; then
+        { IFS= read -r rec_url; IFS= read -r rec_version; } < "$INSTALLED_URL_FILE" || true
+    fi
+    [ "$rec_url" = "$url" ] || return 1
+    # Files written by older versions of this script hold only the URL.
+    [ -z "$rec_version" ] || [ "$rec_version" = "$current" ]
+}
+
 # Returns 0 when statime is installed (freshly or already), 1 when it could not
 # be installed but an existing ntpd-rs setup was left in place. Exits when
 # there is no working time daemon to fall back on.
 ensure_package() {
-    local url="$1" current
-    current="$(installed_version)"
-    if statime_installed && [[ "$current" == 2.* ]] \
-       && [ "$(cat "$INSTALLED_URL_FILE" 2>/dev/null || true)" = "$url" ]; then
-        log "statime ${current} already installed from the configured URL."
+    local url="$1"
+    ensure_work_dir
+    if installed_from_url "$url"; then
+        log "statime $(installed_version) already installed from the configured URL."
         return 0
     fi
     if install_package "$url"; then
@@ -883,6 +1084,10 @@ ensure_package() {
         log "WARNING: keeping installed statime $(installed_version); will retry the package on the next run."
         return 0
     fi
+    # No statime: put back the ntpd-rs hooks this or an earlier, interrupted
+    # switch-over attempt parked, so ntpd-rs stays in charge (and, if the
+    # transaction removed it, reinstalls itself at the next boot).
+    unpark_legacy_hooks
     if pkg_present "$LEGACY_PACKAGE"; then
         log "Switch-over postponed: statime could not be installed, so ntpd-rs and its hook were left untouched. Will retry on the next run."
         return 1
@@ -891,41 +1096,104 @@ ensure_package() {
 }
 
 # ─────────────────── SWITCH-OVER: RETIRE NTPD-RS ──────────────────────
-# Strips one marked block from a hosts-style file and prints the result. An
-# unterminated block is left untouched rather than deleting everything after
-# the BEGIN marker.
+# Prints file $1 without the block(s) marked by lines $2 / $3. Returns 1 and
+# prints nothing if the markers don't form clean BEGIN/END pairs (a BEGIN
+# without an END, an END without a BEGIN, or nested BEGINs): guessing where
+# such a block ends could delete unrelated lines, so the caller must leave the
+# file alone.
 strip_marked_block() {
     local file="$1" begin="$2" end="$3"
     awk -v b="$begin" -v e="$end" '
-        $0 == b           { inblk = 1; buf = $0 ORS; next }
-        inblk && $0 == e  { inblk = 0; buf = ""; next }
-        inblk             { buf = buf $0 ORS; next }
-                          { print }
-        END               { if (inblk) printf "%s", buf }
+        $0 == b { if (inblk) { bad = 1; exit } inblk = 1; next }
+        $0 == e { if (!inblk) { bad = 1; exit } inblk = 0; next }
+        inblk   { next }
+                { out = out $0 ORS }
+        END     { if (bad || inblk) exit 1; printf "%s", out }
     ' "$file"
+}
+
+hosts_marker_warning() {
+    log "WARNING: ${HOSTS_FILE} has an unmatched '$1' / '$2' marker, so it was left unchanged. Remove the stray marker line by hand${3:+; $3}."
 }
 
 # Renames every enabled install_and_enforce_ntpd-rs*.sh hook to *.disabled, so
 # Firewalla no longer re-runs it: it would reinstall ntpd-rs, which conflicts
-# with statime. Called only once statime is installed.
+# with statime. Returns 1 if a hook could not be renamed.
 disable_legacy_hooks() {
     local hook
     [ -d "$POST_MAIN_DIR" ] || return 0
     for hook in "$POST_MAIN_DIR"/$LEGACY_HOOK_GLOB; do
         [ -f "$hook" ] || continue
-        mv -f "$hook" "${hook}.disabled"
+        mv -f -- "$hook" "${hook}.disabled" || return 1
         log "Disabled the ntpd-rs hook: renamed $(basename "$hook") to $(basename "$hook").disabled."
     done
 }
 
+# True if $1 is an ntpd-rs hook path inside POST_MAIN_DIR. PARKED_HOOKS_FILE
+# lives in a pi-owned directory, so its lines are checked before root acts on them.
+is_legacy_hook_path() {
+    local hook="$1"
+    # shellcheck disable=SC2053  # LEGACY_HOOK_GLOB is a glob on purpose
+    [ "$(dirname -- "$hook")" = "$POST_MAIN_DIR" ] && [[ "$(basename -- "$hook")" == $LEGACY_HOOK_GLOB ]]
+}
+
+# Disables the ntpd-rs hooks right before the switch-over transaction and
+# records which ones, first: if the run is cut off mid-transaction, the hook
+# must not reinstall ntpd-rs at the next boot (removing statime again), and if
+# the transaction fails, unpark_legacy_hooks puts them back.
+park_legacy_hooks() {
+    local hook list=""
+    [ -d "$POST_MAIN_DIR" ] || return 0
+    for hook in "$POST_MAIN_DIR"/$LEGACY_HOOK_GLOB; do
+        [ -f "$hook" ] && list+="${hook}"$'\n'
+    done
+    [ -n "$list" ] || return 0
+    ensure_work_dir
+    printf '%s' "$list" > "${WORK_DIR}/parked-hooks" \
+        && write_if_changed "$PARKED_HOOKS_FILE" "${WORK_DIR}/parked-hooks" 644 \
+        && disable_legacy_hooks
+}
+
+# Re-enables the hooks park_legacy_hooks disabled (switch-over failed, statime
+# not installed), so ntpd-rs keeps being enforced. Only hooks still disabled
+# and not replaced in the meantime are renamed back.
+unpark_legacy_hooks() {
+    local hook
+    [ -f "$PARKED_HOOKS_FILE" ] || return 0
+    while IFS= read -r hook; do
+        is_legacy_hook_path "$hook" || continue
+        if [ -f "${hook}.disabled" ] && [ ! -e "$hook" ]; then
+            mv -- "${hook}.disabled" "$hook" \
+                && log "Re-enabled $(basename "$hook"): ntpd-rs stays in charge until the switch-over succeeds."
+        fi
+    done < "$PARKED_HOOKS_FILE"
+    rm -f -- "$PARKED_HOOKS_FILE"
+}
+
 # Removes the rules a script left in its own nat chain and the PREROUTING jump.
+# Bounded: a delete that keeps failing must not loop forever. Returns 1 if the
+# jump is still there afterwards.
 remove_nat_chain() {
     local tool="$1" chain="$2"
-    while "$tool" -t nat -C PREROUTING -j "$chain" >/dev/null 2>&1; do
-        "$tool" -t nat -D PREROUTING -j "$chain" >/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        ipt "$tool" -t nat -C PREROUTING -j "$chain" >/dev/null 2>&1 || break
+        ipt "$tool" -t nat -D PREROUTING -j "$chain" >/dev/null 2>&1 || true
     done
-    "$tool" -t nat -F "$chain" >/dev/null 2>&1 || true
-    "$tool" -t nat -X "$chain" >/dev/null 2>&1 || true
+    ipt "$tool" -t nat -F "$chain" >/dev/null 2>&1 || true
+    ipt "$tool" -t nat -X "$chain" >/dev/null 2>&1 || true
+    if ipt "$tool" -t nat -C PREROUTING -j "$chain" >/dev/null 2>&1; then
+        log "ERROR: $(basename "$tool") still jumps to ${chain}; remove it by hand: $(basename "$tool") -t nat -D PREROUTING -j ${chain}"
+        return 1
+    fi
+}
+
+# Removes only the drop-in the given script wrote (override.conf), keeping any
+# others in the same directory. Returns 1 if there was no drop-in directory.
+remove_unit_override() {
+    local dir="${SYSTEMD_DIR}/${1}.service.d"
+    [ -d "$dir" ] || return 1
+    rm -f -- "${dir}/override.conf"
+    rmdir -- "$dir" 2>/dev/null || true   # only if now empty
 }
 
 # Removes everything install_and_enforce_ntpd-rs.sh set up that statime does
@@ -934,8 +1202,7 @@ retire_ntpd_rs() {
     local tool unit file tmp changed=0
 
     for unit in "${LEGACY_UNIT_NAMES[@]}"; do
-        if [ -d "${SYSTEMD_DIR}/${unit}.service.d" ]; then
-            rm -rf "${SYSTEMD_DIR:?}/${unit}.service.d"
+        if remove_unit_override "$unit"; then
             log "Removed the ${unit}.service override."
             changed=1
         fi
@@ -943,18 +1210,21 @@ retire_ntpd_rs() {
     [ "$changed" -eq 0 ] || $SYSTEMCTL daemon-reload
 
     for tool in "$IPTABLES" "$IP6TABLES"; do
-        if "$tool" -t nat -S "$LEGACY_NAT_CHAIN" >/dev/null 2>&1; then
-            remove_nat_chain "$tool" "$LEGACY_NAT_CHAIN"
-            log "Removed the ${LEGACY_NAT_CHAIN} chain ($(basename "$tool"))."
+        if ipt "$tool" -t nat -S "$LEGACY_NAT_CHAIN" >/dev/null 2>&1; then
+            remove_nat_chain "$tool" "$LEGACY_NAT_CHAIN" \
+                && log "Removed the ${LEGACY_NAT_CHAIN} chain ($(basename "$tool"))."
         fi
     done
 
     if [ -f "$HOSTS_FILE" ] && grep -qxF "$LEGACY_HOSTS_BEGIN" "$HOSTS_FILE"; then
         ensure_work_dir
         tmp="${WORK_DIR}/hosts.legacy"
-        strip_marked_block "$HOSTS_FILE" "$LEGACY_HOSTS_BEGIN" "$LEGACY_HOSTS_END" > "$tmp"
-        write_if_changed "$HOSTS_FILE" "$tmp" 644
-        [ "$WRITE_CHANGED" -eq 0 ] || log "Removed the ntpd-rs block from $HOSTS_FILE."
+        if strip_marked_block "$HOSTS_FILE" "$LEGACY_HOSTS_BEGIN" "$LEGACY_HOSTS_END" > "$tmp"; then
+            write_if_changed "$HOSTS_FILE" "$tmp" 644
+            [ "$WRITE_CHANGED" -eq 0 ] || log "Removed the ntpd-rs block from $HOSTS_FILE."
+        else
+            hosts_marker_warning "$LEGACY_HOSTS_BEGIN" "$LEGACY_HOSTS_END"
+        fi
     fi
 
     # Only the pin the ntpd-rs script wrote: same name could be someone else's.
@@ -967,12 +1237,14 @@ retire_ntpd_rs() {
         rm -f "$file"
     done
 
-    # Leftover /etc/ntpd-rs config from the apt removal. Local operation only.
+    # Leftover /etc/ntpd-rs config from the apt removal. Through apt-get.sh like
+    # every package change (-nu: no apt-get update needed to purge).
     if [ "$(pkg_state "$LEGACY_PACKAGE")" = "config-files" ]; then
-        if dpkg --purge "$LEGACY_PACKAGE" >/dev/null 2>&1; then
-            log "Purged leftover ntpd-rs configuration."
-        else
+        run_apt -nu purge -y "$LEGACY_PACKAGE" >/dev/null 2>&1 || true
+        if [ "$(pkg_state "$LEGACY_PACKAGE")" = "config-files" ]; then
             log "WARNING: could not purge leftover ntpd-rs configuration."
+        else
+            log "Purged leftover ntpd-rs configuration."
         fi
     fi
 }
@@ -1008,10 +1280,25 @@ neutralize_conflicts() {
     done
     [ "${#to_purge[@]}" -gt 0 ] || return 0
 
+    # `apt-get purge -y` also removes every package that depends on these,
+    # without asking. Dry-run it (through apt-get.sh, -s) first and only purge
+    # if nothing else would go.
+    local sim extra
+    if ! sim="$(run_apt -nu -s purge "${to_purge[@]}" 2>&1)"; then
+        log "WARNING: apt cannot plan purging ${to_purge[*]}; skipping it (the services stay masked and apt-pinned)."
+        return 0
+    fi
+    extra="$(awk '$1 == "Purg" || $1 == "Remv" { sub(/:.*/, "", $2); print $2 }' <<<"$sim" \
+        | grep -vxF -f <(printf '%s\n' "${to_purge[@]}") | sort -u | tr '\n' ' ' || true)"
+    if [ -n "$extra" ]; then
+        log "WARNING: purging ${to_purge[*]} would also remove: ${extra% }. Skipping the purge (the services stay masked and apt-pinned)."
+        return 0
+    fi
+
     log "Purging: ${to_purge[*]}..."
     # apt-get.sh can exit non-zero even when apt succeeded, so judge the
     # result by what dpkg reports afterwards, not by the exit code.
-    run_apt purge -y "${to_purge[@]}" || true
+    run_apt -nu purge -y "${to_purge[@]}" || true
     for pkg in "${to_purge[@]}"; do
         if pkg_present "$pkg"; then
             log "WARNING: $pkg is still installed (its service stays masked and apt-pinned)."
@@ -1023,9 +1310,15 @@ neutralize_conflicts() {
 
 # ─────────────────── CONFIG FILES ──────────────────────
 apply_hosts_block() {
-    local tmp="${WORK_DIR}/hosts" entry
+    local tmp="${WORK_DIR}/hosts" base="${WORK_DIR}/hosts.base" entry
+    if [ ! -f "$HOSTS_FILE" ]; then
+        : > "$base"
+    elif ! strip_marked_block "$HOSTS_FILE" "$HOSTS_BEGIN" "$HOSTS_END" > "$base"; then
+        hosts_marker_warning "$HOSTS_BEGIN" "$HOSTS_END" "until then the pinned addresses there are not updated"
+        return 0
+    fi
     {
-        strip_marked_block "$HOSTS_FILE" "$HOSTS_BEGIN" "$HOSTS_END"
+        cat "$base"
         echo "$HOSTS_BEGIN"
         # Only servers with a pinned IP. Unpinned servers and pools are left to
         # DNS: pool members are discovered at run time and can't be pinned.
@@ -1095,9 +1388,16 @@ apply_statime_config() {
     render_statime_config > "$tmp"
     chmod 644 "$tmp"
     ctl="$(statime_ctl_bin)"
-    if [ -n "$ctl" ] && ! "$ctl" validate --config "$tmp" >/dev/null 2>&1; then
-        "$ctl" validate --config "$tmp" >&2 || true
+    if [ -n "$ctl" ] && ! timeout "$CTL_TIMEOUT" "$ctl" validate --config "$tmp" >/dev/null 2>&1; then
+        timeout "$CTL_TIMEOUT" "$ctl" validate --config "$tmp" >&2 || true
         die "Generated statime.toml failed 'statime validate'; leaving $STATIME_CONFIG unchanged."
+    fi
+    # Keep the running config so a new one that validates but won't start can
+    # be backed out (see restore_previous_config).
+    PREV_STATIME_CONFIG=""
+    if [ -f "$STATIME_CONFIG" ] && ! cmp -s "$tmp" "$STATIME_CONFIG"; then
+        PREV_STATIME_CONFIG="${WORK_DIR}/statime.toml.prev"
+        cp -- "$STATIME_CONFIG" "$PREV_STATIME_CONFIG"
     fi
     write_if_changed "$STATIME_CONFIG" "$tmp" 644
     if [ "$WRITE_CHANGED" -eq 1 ]; then
@@ -1121,6 +1421,12 @@ EOF
     write_if_changed "${dir}/override.conf" "$tmp" 644
     if [ "$WRITE_CHANGED" -eq 1 ]; then
         log "Updated ${dir}/override.conf."
+    fi
+    # Also catches a run that wrote the file but died before the reload: the
+    # file is unchanged now, but systemd still runs the old unit definition.
+    if [ "$WRITE_CHANGED" -eq 1 ] \
+       || [ "$($SYSTEMCTL show -p NeedDaemonReload --value "${STATIME_SERVICE}.service" 2>/dev/null || true)" = "yes" ]; then
+        [ "$MARK_RESTART" -eq 0 ] || mark_restart_pending
         $SYSTEMCTL daemon-reload
         CONFIG_CHANGED=1
     fi
@@ -1129,59 +1435,96 @@ EOF
 # ─────────────────── INTERCEPT RULES ──────────────────────
 # All rules live in our own nat chain, rebuilt on every run, so interface or
 # address changes never leave stale rules behind.
+LEGACY_RULE_RE='^-A PREROUTING -i [^ ]+ -p udp -m udp --dport 123 -j REDIRECT --to-ports 123$'
+
 remove_legacy_prerouting_rules() {
     local tool="$1" line
     local -a args
     # Plain REDIRECT rules that very old ntpd-rs script versions added directly in PREROUTING.
     while read -r line; do
         read -r -a args <<< "${line/#-A /-D }"
-        "$tool" -t nat "${args[@]}" >/dev/null 2>&1 || true
-    done < <("$tool" -t nat -S PREROUTING 2>/dev/null \
-             | grep -E '^-A PREROUTING -i [^ ]+ -p udp -m udp --dport 123 -j REDIRECT --to-ports 123$' || true)
+        ipt "$tool" -t nat "${args[@]}" >/dev/null 2>&1 || true
+    done < <(ipt "$tool" -t nat -S PREROUTING 2>/dev/null | grep -E "$LEGACY_RULE_RE" || true)
 }
 
-reset_nat_chain() {
-    local tool="$1"
+# Replaces the contents of our nat chain with the given rules (one rule spec
+# per argument, without "-A CHAIN") in one iptables-restore transaction, so a
+# failure or an interrupted run never leaves the chain half-built. "--noflush"
+# keeps the rest of the table; the ":CHAIN" line creates or empties our chain.
+# Falls back to flush + append where iptables-restore can't be used.
+fill_nat_chain() {
+    local tool="$1" restore="$2" spec rules=""
+    local -a args
+    shift 2
+    for spec in "$@"; do
+        rules+="-A ${NAT_CHAIN} ${spec}"$'\n'
+    done
+    if command -v "$restore" >/dev/null 2>&1 \
+       && printf '*nat\n:%s - [0:0]\n%sCOMMIT\n' "$NAT_CHAIN" "$rules" \
+          | "$restore" -w "$IPT_WAIT_SECONDS" --noflush >/dev/null; then
+        return 0
+    fi
+    log "NOTE: $(basename "$restore") unavailable or failed; rebuilding ${NAT_CHAIN} rule by rule."
     # Some iptables builds (Firewalla's included) echo the rule on stdout for
     # -C/-A/-N; discard it so it doesn't clutter the run output.
-    "$tool" -t nat -N "$NAT_CHAIN" >/dev/null 2>&1 || true
-    "$tool" -t nat -F "$NAT_CHAIN" >/dev/null
-    "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1 \
-        || "$tool" -t nat -A PREROUTING -j "$NAT_CHAIN" >/dev/null
+    ipt "$tool" -t nat -N "$NAT_CHAIN" >/dev/null 2>&1 || true
+    ipt "$tool" -t nat -F "$NAT_CHAIN" >/dev/null
+    for spec in "$@"; do
+        read -r -a args <<<"$spec"
+        ipt "$tool" -t nat -A "$NAT_CHAIN" "${args[@]}" >/dev/null
+    done
+}
+
+# Fills the chain first (a jump to a missing chain is an error), then makes
+# sure PREROUTING jumps to it exactly once.
+install_nat_chain() {
+    local tool="$1" restore="$2"
+    shift 2
+    remove_legacy_prerouting_rules "$tool"
+    fill_nat_chain "$tool" "$restore" "$@"
+    ipt "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1 \
+        || ipt "$tool" -t nat -A PREROUTING -j "$NAT_CHAIN" >/dev/null
 }
 
 apply_intercept_rules() {
     local iface
-    remove_legacy_prerouting_rules "$IPTABLES"
-    reset_nat_chain "$IPTABLES"
+    local -a specs=()
     for iface in "${LAN_IFACES[@]}"; do
         log "IPv4 intercept on ${iface} -> local statime"
-        $IPTABLES -t nat -A "$NAT_CHAIN" -i "$iface" -p udp --dport 123 -j REDIRECT --to-ports 123 >/dev/null
+        specs+=("-i ${iface} -p udp --dport 123 -j REDIRECT --to-ports 123")
     done
+    install_nat_chain "$IPTABLES" "$IPTABLES_RESTORE" "${specs[@]}"
 
-    if ! $IP6TABLES -t nat -S PREROUTING &>/dev/null; then
+    if ! ipt "$IP6TABLES" -t nat -S PREROUTING &>/dev/null; then
         log "WARNING: ip6tables nat table unavailable; IPv6 NTP is not intercepted."
         return 0
     fi
-    remove_legacy_prerouting_rules "$IP6TABLES"
-    reset_nat_chain "$IP6TABLES"
     # IPv6 uses DNAT to the exact address statime listens on: REDIRECT would
     # pick the interface's first address, which may not be one we bind.
+    specs=()
     for iface in "${LAN_IFACES[@]}"; do
         [ -n "${LAN_V6_TARGET[$iface]:-}" ] || continue
         log "IPv6 intercept on ${iface} -> [${LAN_V6_TARGET[$iface]}]:123"
-        $IP6TABLES -t nat -A "$NAT_CHAIN" -i "$iface" -p udp --dport 123 \
-            -j DNAT --to-destination "[${LAN_V6_TARGET[$iface]}]:123" >/dev/null
+        specs+=("-i ${iface} -p udp --dport 123 -j DNAT --to-destination [${LAN_V6_TARGET[$iface]}]:123")
     done
+    install_nat_chain "$IP6TABLES" "$IP6TABLES_RESTORE" "${specs[@]}"
 }
 
+# Removes every intercept rule (ours and the ntpd-rs script's). Best effort;
+# returns 1 if any is still there afterwards, so --rollback can say so.
 remove_intercept_rules() {
-    local tool
+    local tool left=0
     for tool in "$IPTABLES" "$IP6TABLES"; do
+        ipt "$tool" -t nat -S PREROUTING &>/dev/null || continue   # no nat table (IPv6)
         remove_legacy_prerouting_rules "$tool"
-        remove_nat_chain "$tool" "$NAT_CHAIN"
-        remove_nat_chain "$tool" "$LEGACY_NAT_CHAIN"
+        remove_nat_chain "$tool" "$NAT_CHAIN" || left=1
+        remove_nat_chain "$tool" "$LEGACY_NAT_CHAIN" || left=1
+        if ipt "$tool" -t nat -S PREROUTING 2>/dev/null | grep -qE "$LEGACY_RULE_RE"; then
+            log "ERROR: $(basename "$tool") still has old NTP REDIRECT rules in PREROUTING; remove them by hand."
+            left=1
+        fi
     done
+    return "$left"
 }
 
 # ─────────────────── HEALTH ──────────────────────
@@ -1189,7 +1532,8 @@ current_stratum() {
     local ctl
     ctl="$(statime_ctl_bin)"
     [ -n "$ctl" ] || return 0
-    "$ctl" status --config "$STATIME_CONFIG" 2>/dev/null | awk '$1 == "Stratum:" {print $2; exit}' || true
+    timeout "$CTL_TIMEOUT" "$ctl" status --config "$STATIME_CONFIG" 2>/dev/null \
+        | awk '$1 == "Stratum:" {print $2; exit}' || true
 }
 
 # Seconds since the service last entered the active state (0 if unknown).
@@ -1204,11 +1548,22 @@ service_age_seconds() {
     fi
 }
 
+# The counter file is read defensively: an empty or garbled file (a write cut
+# off by power loss) counts as 0 instead of crashing the arithmetic under set -u.
 restart_counter() {
+    local value
     case "$1" in
-        get)       cat "$RESTART_COUNTER_FILE" 2>/dev/null || echo 0 ;;
-        increment) echo $(( $(restart_counter get) + 1 )) > "$RESTART_COUNTER_FILE" ;;
-        reset)     rm -f "$RESTART_COUNTER_FILE" ;;
+        get)
+            value="$(head -c 16 "$RESTART_COUNTER_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+            [[ "$value" =~ ^[0-9]{1,6}$ ]] || value=0
+            echo "$((10#$value))"
+            ;;
+        increment)
+            ensure_work_dir
+            echo $(( $(restart_counter get) + 1 )) > "${WORK_DIR}/restart_counter"
+            write_if_changed "$RESTART_COUNTER_FILE" "${WORK_DIR}/restart_counter" 644
+            ;;
+        reset) rm -f "$RESTART_COUNTER_FILE" ;;
     esac
 }
 
@@ -1275,7 +1630,8 @@ show_status() {
     local ctl
     ctl="$(statime_ctl_bin)"
     if [ -n "$ctl" ]; then
-        "$ctl" status --config "$STATIME_CONFIG" || log "Unable to fetch status (the daemon may still be starting)."
+        timeout "$CTL_TIMEOUT" "$ctl" status --config "$STATIME_CONFIG" \
+            || log "Unable to fetch status (the daemon may still be starting)."
     fi
 }
 
@@ -1317,12 +1673,15 @@ nts_ke_probe() {
 # Asking a public resolver directly bypasses this box's DNS, which would just
 # return the /etc/hosts pins.
 resolve_host() {
-    local host="$1" type
+    local host="$1" type addr
     command -v dig &>/dev/null || return 0
     for type in A AAAA; do
-        dig +short +time=3 +tries=1 "$host" "$type" "@${STATIME_VERIFY_RESOLVER}" 2>/dev/null \
-            | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+:[0-9A-Fa-f:]*$' || true
+        # +short also prints CNAME targets; keep the addresses only.
+        while read -r addr; do
+            is_ip "$addr" && printf '%s\n' "$addr"
+        done < <(dig +short +time=3 +tries=1 "$host" "$type" "@${STATIME_VERIFY_RESOLVER}" 2>/dev/null || true)
     done
+    return 0
 }
 
 have_dig() { command -v dig &>/dev/null; }
@@ -1333,7 +1692,7 @@ system_resolver() {
     local ns
     ns="$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)"
     ns="${ns%%%*}"   # drop an IPv6 zone index such as %eth0
-    [[ "$ns" =~ ^[0-9A-Fa-f.:]+$ ]] && printf '%s' "$ns"
+    is_ip "$ns" && printf '%s' "$ns"
     return 0
 }
 
@@ -1542,46 +1901,138 @@ verify_sources() {
     return "$EXIT_SOURCES_NEED_FIX"
 }
 
+# Prints the server and pool entries that env file $1 defines, one per line as
+# "S<entry>" / "P<entry>", by sourcing it in a child shell the way load_env
+# does. Fails if the file doesn't source cleanly.
+env_file_entries() {
+    # shellcheck disable=SC2016  # $1 and the arrays expand in the child shell
+    bash -c '
+        source "$1" >/dev/null 2>&1 || exit 1
+        for e in ${STATIME_NTS_SERVERS[@]+"${STATIME_NTS_SERVERS[@]}"}; do printf "S%s\n" "$e"; done
+        for e in ${STATIME_NTS_POOLS[@]+"${STATIME_NTS_POOLS[@]}"}; do printf "P%s\n" "$e"; done
+    ' _ "$1"
+}
+
+# awk program for one --fix edit. Only looks inside the STATIME_NTS_SERVERS=( )
+# array (never pools, comments or other variables) and edits the first entry
+# that is exactly TOK, delimited by quotes, spaces or parentheses.
+#   replace: TOK becomes REPL.
+#   disable: a line holding only that entry is commented out with NOTE
+#            appended; an entry sharing its line with others (or with the
+#            "STATIME_NTS_SERVERS=(" / ")" parts) is cut out of the line and
+#            recorded in a comment at its end, so the array still parses.
+# Inputs come from the environment (not awk -v, which mangles backslashes).
+# shellcheck disable=SC2016  # awk program, not shell
+FIX_AWK='
+function region_end(s, from,   i, c, q) {
+    # First ")" or comment "#" outside quotes at/after from, else length+1.
+    CLOSED = 0; q = ""
+    for (i = from; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { if (c == q) q = ""; continue }
+        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == ")") { CLOSED = 1; return i }
+        if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t(]/)) return i
+    }
+    return length(s) + 1
+}
+function find_tok(s, t, from, to,   off, i, a, b) {
+    for (off = from; off < to; off = i + 1) {
+        i = index(substr(s, off, to - off), t)
+        if (!i) return 0
+        i += off - 1
+        if (i + length(t) > to) return 0
+        a = (i > 1) ? substr(s, i - 1, 1) : ""
+        b = substr(s, i + length(t), 1)
+        if ((a == "" || a ~ /["\047 \t(]/) && (i + length(t) == to || b ~ /["\047 \t)]/)) return i
+    }
+    return 0
+}
+function edit(s, i,   qs, qe, q, before, after, rest) {
+    if (KIND == "replace")
+        return substr(s, 1, i - 1) REPL substr(s, i + length(TOK))
+    qs = i; qe = i + length(TOK) - 1
+    q = (i > 1) ? substr(s, i - 1, 1) : ""
+    if ((q == "\"" || q == "\047") && substr(s, qe + 1, 1) == q) { qs--; qe++ }
+    before = substr(s, 1, qs - 1); after = substr(s, qe + 1)
+    rest = before after
+    if (rest ~ /^[ \t]*$/ || rest ~ /^[ \t]*#/) {
+        match(s, /^[ \t]*/)
+        return substr(s, 1, RLENGTH) "# " substr(s, RLENGTH + 1) "  # " NOTE
+    }
+    if (after ~ /^[ \t]/) after = substr(after, 2)
+    else if (before ~ /[ \t]$/) before = substr(before, 1, length(before) - 1)
+    return before after "  # " substr(s, qs, qe - qs + 1) " " NOTE
+}
+BEGIN {
+    TOK = ENVIRON["FIX_TOK"]; KIND = ENVIRON["FIX_KIND"]
+    REPL = ENVIRON["FIX_REPL"]; NOTE = ENVIRON["FIX_NOTE"]
+    opener = "^[ \t]*STATIME_NTS_SERVERS[+]?=[(]"
+}
+{
+    s = $0
+    if (s ~ /^[ \t]*#/) { print; next }
+    if (!inarr) {
+        if (!match(s, opener)) { print; next }
+        inarr = 1; start = RSTART + RLENGTH
+    } else {
+        start = 1
+    }
+    end = region_end(s, start)
+    if (!done && (i = find_tok(s, TOK, start, end))) { s = edit(s, i); done = 1 }
+    if (CLOSED) inarr = 0
+    print s
+}
+'
+
 # Writes env file $1 to $2 with VERIFY_ACTIONS applied: stale IPs are
-# replaced, dead entries are commented out with a dated reason. Lines are
-# matched by their exact "hostname:ip" token ("hostname" for unpinned
-# servers), so the rest of the file -- including STATIME_NTS_POOLS -- is left
-# exactly as it was.
+# replaced, dead entries are commented out with a dated reason (see FIX_AWK).
+# Sets FIX_APPLIED (the actions that matched an entry), FIX_MISSED (how many
+# didn't) and FIX_EXPECTED (STATIME_NTS_SERVERS as the new file must define it).
 rewrite_env_for_fixes() {
-    local action kind host old new today tok src="$1" dst="$2"
+    local action kind host old new today tok i src="$1" dst="$2"
     today="$(date +%F)"
-    cp "$src" "$dst"
+    cp -- "$src" "$dst"
+    FIX_APPLIED=()
+    FIX_MISSED=0
+    FIX_EXPECTED=("${STATIME_NTS_SERVERS[@]}")
     for action in "${VERIFY_ACTIONS[@]}"; do
         IFS='|' read -r kind host old new <<<"$action"
         tok="$host"
         [ -n "$old" ] && tok="${host}:${old}"
-        awk -v tok="$tok" -v kind="$kind" -v repl="${host}:${new}" \
-            -v note="disabled ${today} by --verify-sources: ${new}" '
-            function has_tok(s, t,   i, a, b) {
-                i = index(s, t)
-                if (!i) return 0
-                a = (i == 1) ? "" : substr(s, i - 1, 1)
-                b = substr(s, i + length(t), 1)
-                return (a == "" || a ~ /["'"'"' (]/) && (b == "" || b ~ /["'"'"' )]/)
-            }
-            !done && $0 !~ /^[[:space:]]*#/ && has_tok($0, tok) {
-                if (kind == "replace") {
-                    i = index($0, tok)
-                    $0 = substr($0, 1, i - 1) repl substr($0, i + length(tok))
-                } else {
-                    match($0, /^[[:space:]]*/)
-                    $0 = substr($0, 1, RLENGTH) "# " substr($0, RLENGTH + 1) "  # " note
-                }
-                done = 1
-            }
-            { print }
-        ' "$dst" > "${dst}.next"
-        mv "${dst}.next" "$dst"
+        FIX_TOK="$tok" FIX_KIND="$kind" FIX_REPL="${host}:${new}" \
+        FIX_NOTE="disabled ${today} by --verify-sources: ${new}" \
+            awk "$FIX_AWK" "$dst" > "${dst}.next"
+        if cmp -s -- "$dst" "${dst}.next"; then
+            FIX_MISSED=$((FIX_MISSED + 1))
+            log "  could not find \"${tok}\" in STATIME_NTS_SERVERS; change it by hand."
+            rm -f -- "${dst}.next"
+            continue
+        fi
+        mv -f -- "${dst}.next" "$dst"
+        FIX_APPLIED+=("$action")
+        # Mirror the edit on the list the file must define afterwards.
+        for i in "${!FIX_EXPECTED[@]}"; do
+            [ "${FIX_EXPECTED[$i]}" = "$tok" ] || continue
+            if [ "$kind" = "replace" ]; then
+                FIX_EXPECTED[i]="${host}:${new}"
+            else
+                unset 'FIX_EXPECTED[i]'
+            fi
+            break
+        done
     done
 }
 
+# Rewrites ENV_FILE from VERIFY_ACTIONS. The edited copy is re-sourced and must
+# define exactly the expected server and pool lists before it replaces ENV_FILE
+# (atomically, after a backup); otherwise nothing is changed. Sets FIX_CHANGED
+# (1 if ENV_FILE was rewritten) and FIX_RC (EXIT_SOURCES_NEED_FIX if some fix
+# could not be applied).
 apply_source_fixes() {
-    local action kind host old new tmp backup mode
+    local action kind host old new tmp backup e want got
+    FIX_CHANGED=0
+    FIX_RC=0
     if [ "$VERIFY_USABLE" -eq 0 ]; then
         die "Every NTS source failed the check -- that looks like a network or DNS problem, not dead servers. ${ENV_FILE} was not changed."
     fi
@@ -1589,16 +2040,26 @@ apply_source_fixes() {
     tmp="${WORK_DIR}/statime.env.new"
     rewrite_env_for_fixes "$ENV_FILE" "$tmp"
 
-    if cmp -s "$tmp" "$ENV_FILE"; then
+    if [ "${#FIX_APPLIED[@]}" -eq 0 ]; then
         log "No matching entries found to change in ${ENV_FILE}; edit it by hand."
+        FIX_RC="$EXIT_SOURCES_NEED_FIX"
         return 0
     fi
+    want="$(
+        for e in "${FIX_EXPECTED[@]}"; do printf 'S%s\n' "$e"; done
+        for e in "${STATIME_NTS_POOLS[@]}"; do printf 'P%s\n' "$e"; done
+    )"
+    if ! got="$(env_file_entries "$tmp")" || [ "$got" != "$want" ]; then
+        die "Editing ${ENV_FILE} did not produce the expected server list (unusual layout?); it was NOT changed. Apply the changes listed above by hand."
+    fi
+
     backup="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-    cp -p "$ENV_FILE" "$backup"
-    mode="$(stat -c '%a' "$ENV_FILE")"
-    write_if_changed "$ENV_FILE" "$tmp" "$mode"
+    [ ! -e "$backup" ] || backup="${backup}-$$"
+    cp -p -- "$ENV_FILE" "$backup"
+    write_if_changed "$ENV_FILE" "$tmp" "$(stat -c '%a' "$ENV_FILE")"
+    FIX_CHANGED=1
     log "Updated ${ENV_FILE} (backup: ${backup}):"
-    for action in "${VERIFY_ACTIONS[@]}"; do
+    for action in "${FIX_APPLIED[@]}"; do
         IFS='|' read -r kind host old new <<<"$action"
         if [ "$kind" = "replace" ]; then
             log "  replaced ${host} ${old} -> ${new}"
@@ -1606,28 +2067,87 @@ apply_source_fixes() {
             log "  commented out ${host} (${old:-not pinned})"
         fi
     done
+    [ "$FIX_MISSED" -eq 0 ] || FIX_RC="$EXIT_SOURCES_NEED_FIX"
 }
 
 # ─────────────────── MODES ──────────────────────
-# Shared by the default mode and --update-config.
+# A config that passes `statime validate` can still fail at start (an address
+# it can't bind, say). Put the previous statime.toml back so the box keeps a
+# working time service; the next run tries the new config again.
+restore_previous_config() {
+    if [ -z "$PREV_STATIME_CONFIG" ] || [ ! -f "$PREV_STATIME_CONFIG" ]; then
+        return 0
+    fi
+    log "Restoring the previous ${STATIME_CONFIG}..."
+    if write_if_changed "$STATIME_CONFIG" "$PREV_STATIME_CONFIG" 644 && $SYSTEMCTL restart "$STATIME_SERVICE"; then
+        log "$STATIME_SERVICE is running on the previous configuration."
+        rm -f "$PENDING_RESTART_FILE"
+    else
+        log "ERROR: $STATIME_SERVICE does not start on the previous configuration either."
+    fi
+}
+
+# Shared by the default mode, --update-config and --verify-sources --fix.
 apply_and_enforce() {
     ensure_work_dir
+    # Config written by an earlier run that died before restarting statime
+    # looks unchanged now; the marker is what still triggers the restart.
+    if [ -e "$PENDING_RESTART_FILE" ]; then
+        log "An earlier run changed the configuration but did not restart ${STATIME_SERVICE}; restarting it now."
+        CONFIG_CHANGED=1
+    fi
+    MARK_RESTART=1
     apply_hosts_block
     apply_statime_config
     apply_unit_override
+    MARK_RESTART=0
 
     $SYSTEMCTL unmask "$STATIME_SERVICE" 2>/dev/null || true
     $SYSTEMCTL is-enabled --quiet "$STATIME_SERVICE" 2>/dev/null || $SYSTEMCTL enable "$STATIME_SERVICE"
 
     if [ "$CONFIG_CHANGED" -eq 1 ] || ! $SYSTEMCTL is-active --quiet "$STATIME_SERVICE"; then
         log "Starting/restarting $STATIME_SERVICE..."
-        $SYSTEMCTL restart "$STATIME_SERVICE" \
-            || die "$STATIME_SERVICE failed to start; intercept rules not changed. See 'journalctl -u $STATIME_SERVICE'."
+        if ! $SYSTEMCTL restart "$STATIME_SERVICE"; then
+            restore_previous_config
+            die "$STATIME_SERVICE failed to start on the new configuration; intercept rules not changed. See 'journalctl -u $STATIME_SERVICE'."
+        fi
+        rm -f "$PENDING_RESTART_FILE"
     else
         run_health_check
     fi
 
     apply_intercept_rules
+}
+
+# Serializes runs of this script, and with the old ntpd-rs installer's lock
+# (if that installer was ever used) so the two never change the box at the
+# same time during the switch-over. A run that waited while --rollback
+# disabled this script (Firewalla can queue several) must not re-install
+# everything afterwards.
+acquire_lock() {
+    local mode="$1"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log "Another run of ${SCRIPT_NAME} is active; waiting up to ${LOCK_WAIT_SECONDS}s..."
+        flock -w "$LOCK_WAIT_SECONDS" 9 \
+            || die "Another run of ${SCRIPT_NAME} is still active after ${LOCK_WAIT_SECONDS}s; giving up."
+    fi
+    if [ -d "$LEGACY_STATE_DIR" ]; then
+        exec 8>"$LEGACY_LOCK_FILE"
+        flock -w "$LOCK_WAIT_SECONDS" 8 \
+            || die "install_and_enforce_ntpd-rs.sh is still running after ${LOCK_WAIT_SECONDS}s; try again later."
+    fi
+    if [ "$mode" != "rollback" ] && [ ! -e "$SCRIPT_PATH" ]; then
+        log "${SCRIPT_PATH} was disabled or removed (e.g. by --rollback) while this run waited; exiting without changes."
+        exit 0
+    fi
+}
+
+# The slow, read-only parts of interactive runs (server checks, waiting for
+# sync) don't need the locks, and holding them would stall boot-time runs.
+release_lock() {
+    flock -u 9 2>/dev/null || true
+    flock -u 8 2>/dev/null || true
 }
 
 mode_enforce() {
@@ -1651,11 +2171,14 @@ mode_enforce() {
 
     # From here on statime is installed. The ntpd-rs hook must go before
     # anything else: at the next boot it would reinstall ntpd-rs, which
-    # conflicts with (and would remove) statime.
+    # conflicts with (and would remove) statime. Hooks parked for the
+    # transaction stay disabled for good.
     disable_legacy_hooks
+    rm -f -- "$PARKED_HOOKS_FILE"
     retire_ntpd_rs
     neutralize_conflicts
     apply_and_enforce
+    release_lock
     [ "$INSTALL_STATE" != "switch-over" ] \
         || log "Switch-over complete. ntpd-rs.env was kept; statime reads ${ENV_FILE} from now on."
     if [ "$INTERACTIVE" -eq 1 ]; then
@@ -1671,6 +2194,8 @@ mode_enforce() {
     log "Done."
 }
 
+# The check itself runs without the lock (it only reads); --fix takes the lock
+# before it changes anything.
 mode_verify_sources() {
     local fix="$1" rc=0
     load_env
@@ -1690,17 +2215,20 @@ mode_verify_sources() {
         [ "$VERIFY_POOL_PROBLEMS" -eq 0 ] || log "$pool_note"
         exit "$EXIT_SOURCES_NEED_FIX"
     fi
+    acquire_lock verify
     apply_source_fixes
-    load_env
-    if statime_installed; then
-        discover_network
-        apply_and_enforce
-        log "Applied the updated server list."
-    else
-        log "statime is not installed yet; the new server list will be used by the next install run."
+    if [ "$FIX_CHANGED" -eq 1 ]; then
+        load_env
+        if statime_installed; then
+            discover_network
+            apply_and_enforce
+            log "Applied the updated server list."
+        else
+            log "statime is not installed yet; the new server list will be used by the next install run."
+        fi
     fi
-    if [ "$VERIFY_POOL_PROBLEMS" -gt 0 ]; then
-        log "$pool_note"
+    [ "$VERIFY_POOL_PROBLEMS" -eq 0 ] || log "$pool_note"
+    if [ "$FIX_RC" -ne 0 ] || [ "$VERIFY_POOL_PROBLEMS" -gt 0 ]; then
         exit "$EXIT_SOURCES_NEED_FIX"
     fi
 }
@@ -1713,28 +2241,58 @@ mode_update_config() {
     log "Configuration applied."
 }
 
-mode_rollback() {
-    log "===== ROLLBACK MODE ====="
-    local svc hook
+# --rollback steps. Each returns non-zero on failure; mode_rollback runs all
+# of them regardless (set -e is off inside a function called with ||).
+
+# Renames this script's copies in post_main.d to *.disabled so Firewalla stops
+# running them: the one with this script's name, the canonical name, and any
+# other .sh there with exactly this script's content.
+disable_hooks() {
+    local f name found=0
+    for f in "${POST_MAIN_DIR}"/*.sh; do
+        [ -f "$f" ] || continue
+        name="$(basename "$f")"
+        if [ "$name" = "$SCRIPT_NAME" ] || [ "$name" = "$CANONICAL_NAME" ] || cmp -s "$f" "$SCRIPT_PATH"; then
+            mv -f -- "$f" "${f}.disabled" || return 1
+            log "Disabled hook: renamed ${f} to ${f}.disabled (rename back to re-enable)."
+            found=1
+        fi
+    done
+    [ "$found" -eq 1 ] || log "NOTE: no copy of this script in ${POST_MAIN_DIR}; nothing to disable there."
+    return 0
+}
+
+# Stops statime and removes only the drop-in this script wrote.
+stop_statime_service() {
     $SYSTEMCTL stop "${STATIME_SERVICE}.service" 2>/dev/null || true
     $SYSTEMCTL disable "${STATIME_SERVICE}.service" 2>/dev/null || true
-    rm -rf "${SYSTEMD_DIR:?}/${STATIME_SERVICE}.service.d"
-
-    remove_intercept_rules
-    log "Removed NTP intercept rules."
-
-    if [ -f "$HOSTS_FILE" ]; then
-        ensure_work_dir
-        strip_marked_block "$HOSTS_FILE" "$HOSTS_BEGIN" "$HOSTS_END" > "${WORK_DIR}/hosts"
-        write_if_changed "$HOSTS_FILE" "${WORK_DIR}/hosts" 644
+    remove_unit_override "$STATIME_SERVICE" || true
+    if $SYSTEMCTL is-active --quiet "${STATIME_SERVICE}.service" 2>/dev/null; then
+        log "ERROR: ${STATIME_SERVICE}.service is still running."
+        return 1
     fi
-    rm -f "$APT_PIN_FILE"
+}
 
+remove_hosts_block() {
+    [ -f "$HOSTS_FILE" ] || return 0
+    ensure_work_dir
+    if ! strip_marked_block "$HOSTS_FILE" "$HOSTS_BEGIN" "$HOSTS_END" > "${WORK_DIR}/hosts"; then
+        hosts_marker_warning "$HOSTS_BEGIN" "$HOSTS_END" "then delete the block between the markers"
+        return 1
+    fi
+    write_if_changed "$HOSTS_FILE" "${WORK_DIR}/hosts" 644
+}
+
+unmask_competing_services() {
+    local svc
+    rm -f -- "$APT_PIN_FILE" || return 1
     for svc in "${COMPETING_SERVICES[@]}"; do
         $SYSTEMCTL unmask "${svc}.service" 2>/dev/null || true
     done
     $SYSTEMCTL daemon-reload
+}
 
+restore_timesyncd() {
     # Ubuntu 22.04 (Firewalla's base) uses systemd-timesyncd. It is masked,
     # never purged, so this normally works without network access.
     if ! $SYSTEMCTL cat systemd-timesyncd.service &>/dev/null; then
@@ -1744,26 +2302,26 @@ mode_rollback() {
         log "systemd-timesyncd restored."
     else
         log "ERROR: could not start systemd-timesyncd. Time sync is NOT running; fix manually."
+        return 1
     fi
-
-    # Stop Firewalla from re-running the installer at the next boot.
-    hook="${POST_MAIN_DIR}/${SCRIPT_NAME}"
-    if [ -f "$hook" ]; then
-        mv -f "$hook" "${hook}.disabled"
-        log "Disabled hook: renamed to ${hook}.disabled (rename back to re-enable)."
-    fi
-
-    log "Rollback complete. statime is still installed but stopped; see README to uninstall."
-    log "To go back to ntpd-rs instead, rename install_and_enforce_ntpd-rs.sh.disabled in ${POST_MAIN_DIR} back and run it: it reinstalls ntpd-rs, which replaces statime."
 }
 
-# Holds the old ntpd-rs installer's lock (if that installer was ever used) for
-# the rest of this run, so the two scripts never change the box at the same
-# time during the switch-over.
-take_legacy_lock() {
-    [ -d "$LEGACY_STATE_DIR" ] || return 0
-    exec 8>"$LEGACY_LOCK_FILE"
-    flock -w 300 8 || die "install_and_enforce_ntpd-rs.sh is still running; try again later."
+mode_rollback() {
+    log "===== ROLLBACK MODE ====="
+    local step failed=()
+    # Order matters: the hook goes first so a boot or Firewalla service restart
+    # can't re-install mid-rollback, and the intercept rules go before statime
+    # stops so LAN NTP is never redirected to a daemon that isn't running.
+    for step in disable_hooks remove_intercept_rules stop_statime_service \
+                remove_hosts_block unmask_competing_services restore_timesyncd; do
+        "$step" || failed+=("$step")
+    done
+    rm -f -- "$PENDING_RESTART_FILE" "$RESTART_COUNTER_FILE" "$PARKED_HOOKS_FILE"
+    if [ "${#failed[@]}" -gt 0 ]; then
+        die "Rollback finished with errors in: ${failed[*]}. See the messages above."
+    fi
+    log "Rollback complete. statime is still installed but stopped; see README to uninstall."
+    log "To go back to ntpd-rs instead, rename install_and_enforce_ntpd-rs.sh.disabled in ${POST_MAIN_DIR} back and run it: it reinstalls ntpd-rs, which replaces statime."
 }
 
 main() {
@@ -1793,8 +2351,10 @@ main() {
     fi
     mkdir -p "$LOG_DIR" "$STATE_DIR"
     trap cleanup EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    rotate_log
 
     if [ "$mode" != "enforce" ] && [ -n "$cli_url" ]; then
         die "A package URL is only accepted in the default (install) mode."
@@ -1803,11 +2363,8 @@ main() {
         die "--fix is only valid together with --verify-sources."
     fi
 
-    exec 9>"$LOCK_FILE"
-    flock -w 300 9 || die "Another run of ${SCRIPT_NAME} is still active."
-    take_legacy_lock
-
     log "===== statime enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
+    [ "$mode" = "verify" ] || acquire_lock "$mode"
     case "$mode" in
         enforce)  mode_enforce "$cli_url" ;;
         update)   mode_update_config ;;

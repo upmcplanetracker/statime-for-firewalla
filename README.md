@@ -64,27 +64,38 @@ Or print the default with `./install_and_enforce_statime.sh --print-default-env`
 ### Switching over from ntpd-rs: what happens, in order
 
 1.  `statime.env` is created from `ntpd-rs.env` if it doesn't exist yet.
-2.  The statime `.deb` for your architecture is downloaded and checked against the release's `SHA256SUMS`.
-3.  **One apt transaction** installs statime and removes ntpd-rs (`apt-get install ./statime_….deb ntpd-rs-`). The two packages conflict (both provide `time-daemon`), so this is the only clean way to swap them. If the download, the checksum or the install fails, the run ends here with `Switch-over postponed` and **nothing** has changed: ntpd-rs, its hook and its rules keep working, and the next boot tries again.
-4.  `install_and_enforce_ntpd-rs.sh` in `post_main.d` is renamed to `install_and_enforce_ntpd-rs.sh.disabled`. This must happen now: at the next boot the old script would reinstall ntpd-rs, which would remove statime.
+2.  The statime `.deb` for your architecture is downloaded and checked against the release's `SHA256SUMS`. If the download or the checksum fails, the run ends here with `Switch-over postponed` and **nothing** has changed.
+3.  `install_and_enforce_ntpd-rs.sh` in `post_main.d` is "parked": renamed to `install_and_enforce_ntpd-rs.sh.disabled`, and recorded in `~/.firewalla/config/statime-parked-ntpd-rs-hooks`. This happens right before the apt transaction, so that if the box loses power in the middle of it, the old hook can't reinstall ntpd-rs (and remove statime) at the next boot.
+4.  **One apt transaction**, through Firewalla's `apt-get.sh`, installs statime and removes ntpd-rs (`install ./statime_….deb ntpd-rs-`). The two packages conflict (both provide `time-daemon`), so this is the only clean way to swap them. If it fails, the parked hook is renamed back and the run ends with `Switch-over postponed`: ntpd-rs, its hook and its rules keep working, and the next boot tries again. If statime got installed, the hook stays disabled for good (and the record is deleted). A run that finds a record but no statime (an earlier run was cut off) renames the hooks back the same way.
 5.  ntpd-rs leftovers are removed: the `NTPD_RS_INTERCEPT` nat chain, the `# BEGIN NTPD-RS HOSTS` block, `/etc/apt/preferences.d/block-ntp` (only if it's the one the ntpd-rs script wrote), the `ntpd-rs.service.d` override, `ntpd-rs-installed-url`, and the leftover `/etc/ntpd-rs` config.
 6.  ntpd-rs joins the list of masked and apt-pinned competing services, so nothing brings it back behind statime's back.
 7.  `statime.toml` is generated and validated, statime is started, and the `STATIME_INTERCEPT` rules are applied.
 
-The two scripts never change the box at the same time: the new one also takes the old one's lock file. If the switch-over happens at a boot rather than by hand, the old hook may still run once that boot (it just re-applies ntpd-rs); the new script then switches over and disables it. Running the new script by hand the first time avoids that.
+The two scripts never change the box at the same time: the new one also takes the old one's lock file (waiting up to 15 minutes for it). If the switch-over happens at a boot rather than by hand, the old hook may still run once that boot (it just re-applies ntpd-rs); the new script then switches over and disables it. Running the new script by hand the first time avoids that.
 
 ### What the script sets up
 
 *   **Auto discovery** of your LAN interfaces: bridges with an IPv4 address (falling back to physical `eth*`/`en*`/`wl*` interfaces), excluding the WAN (the default route's interface), names containing `wan`, `ppp`, `tun`, `wg`, `vpn`, and container bridges.
 *   **`/etc/statime/statime.toml`**: one NTS source per server, one NTS pool source per pool, and an NTP server on every LAN IPv4 address and on each LAN interface's IPv6 ULA (or global) address. The generated file is checked with `statime validate` before it replaces the running config.
-*   **Package**: `statime` 2.x from the official release, checksum-verified. If a later upgrade fails (e.g. WAN not up yet at boot), the installed version is kept and enforcement continues.
-*   **Competing services** (`ntpd-rs`, `chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) are stopped and masked, pinned off in `/etc/apt/preferences.d/statime-block-ntp`, and purged if installed (`systemd-timesyncd` is only masked, so [Rollback](#rollback-emergency-revert) works offline).
-*   **Hosts pins**: a `# BEGIN STATIME HOSTS` block in `/etc/hosts` for every `hostname:ip` server, so the NTS handshake doesn't depend on local DNS early in boot.
-*   **Intercept**: `iptables` REDIRECT and `ip6tables` DNAT rules for UDP 123 in a dedicated `STATIME_INTERCEPT` nat chain, rebuilt on every run.
+*   **Package**: `statime` 2.x from the official release, checksum-verified and checked to be complete. Downloads are https-only and capped at 5 minutes. If a later upgrade fails (e.g. WAN not up yet at boot), the installed version is kept and enforcement continues.
+*   **Firewalla's `apt-get.sh` for every package change**, never plain `apt-get` or `dpkg`: on boxes whose root filesystem is a RAM overlay, the wrapper also applies the change to the underlying disk so it survives a reboot, and it repairs an install cut off by power loss (`dpkg --configure -a`) before each call. The script passes `FIREWALLA_HOME` to the wrapper itself, because `sudo` clears it and the wrapper needs it to detect the overlay. If the wrapper is missing, the script refuses to touch packages.
+*   **Competing services** (`ntpd-rs`, `chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) are stopped and masked, pinned off in `/etc/apt/preferences.d/statime-block-ntp`, and purged if installed (`systemd-timesyncd` is only masked, so [Rollback](#rollback-emergency-revert) works offline). The purge is dry-run first (`apt-get.sh -s`) and skipped with a warning if it would also remove any other package.
+*   **Hosts pins**: a `# BEGIN STATIME HOSTS` block in `/etc/hosts` for every `hostname:ip` server, so the NTS handshake doesn't depend on local DNS early in boot. If the markers don't form a clean pair (one was deleted by hand), the file is left alone with a warning rather than guessing where the block ends.
+*   **Intercept**: `iptables` REDIRECT and `ip6tables` DNAT rules for UDP 123 in a dedicated `STATIME_INTERCEPT` nat chain, replaced on every run in one `iptables-restore --noflush` transaction (never half-built). All `iptables` calls wait up to 30 s for the firewall lock Firewalla holds while it rebuilds its own rules.
 *   **Crash recovery**: a systemd override adds `Restart=on-failure` (upstream ships `Restart=no`) and `Conflicts=` with every other time daemon.
 *   **Health check**: on each run that doesn't restart statime anyway, if it isn't running, or is still at stratum 16 after 15 minutes, it is restarted, at most 3 times in a row.
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts statime when its configuration changed or it isn't running.
+
+### Interrupted runs
+
+Firewalla runs the script at boot and whenever its services restart, so a run can be cut off by a reboot, a power loss or a full disk. That never loses data or leaves time sync broken:
+
+*   Every file the script writes (`/etc/hosts`, `statime.toml`, the unit override, `statime.env` on creation and during `--fix`, its state files) goes to a temporary file next to it and is renamed into place, so it is either the old version or the new one.
+*   Before changing a file statime reads, the script records a pending restart (`/var/lib/statime-installer/restart_pending`). If the run dies before restarting statime, the next run restarts it instead of finding the files "unchanged". The same goes for a unit override written but never reloaded.
+*   A new `statime.toml` that passes `statime validate` but won't start (e.g. it can't bind an address) is replaced by the previous one, statime is restarted on that, and the run ends with an error; the next run tries the new config again.
+*   `statime` CLI calls and downloads have time limits, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever. Runs wait up to 15 minutes for each other; a manual run stops blocking the others once the system changes are done, before it checks servers and waits for sync. A run still waiting when `--rollback` disables the script exits without changing anything.
+*   The log is moved to `/log/statime-installer.log.1` once it passes 1 MB, so it can't fill `/log`.
 
 Manual runs also check every NTS source (see [`--verify-sources`](#checking-your-nts-servers---verify-sources)) and print warnings without changing anything, then wait up to 2 minutes for statime to synchronize before printing `statime status`.
 
@@ -126,7 +137,7 @@ All editable settings live in **`/home/pi/.firewalla/config/statime.env`**, not 
 | `STATIME_DEB_SHA256` | Optional exact package hash. Needed to verify a custom URL; also checked for official releases if set. |
 | `STATIME_RELEASE_BASE_URL` | Where official releases are downloaded from. Statime is still released from the ntpd-rs repository; change this only if upstream moves. |
 
-At least one server **or** pool is required. Malformed entries are rejected. Keep the file `root:root` and not group/world-writable (`chmod 644`); the script refuses to source it otherwise.
+At least one server **or** pool is required. Malformed entries are rejected, including pinned IPs that aren't valid IPv4/IPv6 addresses (e.g. `999.1.1.1`) and a hostname or pool listed twice. Keep the file `root:root` and not group/world-writable (`chmod 644`), with Unix (LF) line endings; the script refuses to source it otherwise (a symlink is checked at its target). The one-time migration from `ntpd-rs.env` tolerates Windows line endings and drops duplicate entries with a warning.
 
 After changing servers, pools or the observation path:
 
@@ -184,9 +195,11 @@ For each pinned server, the script looks up the hostname's current addresses thr
 | `DEAD` | Nothing passes (or the name no longer resolves). `--fix` comments the line out with a dated reason. |
 | `FAIL` | A pool problem: no SRV records, no target answers NTS-KE, or the local resolver doesn't return DNSSEC-signed SRV records. Reported only. |
 
-It changes nothing and exits `3` if anything needs attention. To apply the fixes (with a backup `statime.env.bak-YYYYMMDD-HHMMSS`):
+It changes nothing and exits `3` if anything needs attention. The check doesn't block other runs of the script; `--fix` waits for them before changing anything. To apply the fixes (with a backup `statime.env.bak-YYYYMMDD-HHMMSS`):
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_statime.sh --verify-sources --fix
+
+Only entries inside `STATIME_NTS_SERVERS=( ... )` are edited. A dead server sharing its line with other entries (e.g. a one-line `STATIME_NTS_SERVERS=("a:1.2.3.4" "b:5.6.7.8")`) is cut out of the line and recorded in a comment at its end, so the others keep working. Before the file is replaced (in one step), the edited copy is loaded the way the script loads it and must list exactly the expected servers and pools; otherwise it is left untouched and you're told to make the change by hand. `--fix` exits `3` if any fix couldn't be applied or a pool still fails.
 
 If **every** source fails, `--fix` refuses to change anything: that usually means the Firewalla's internet or DNS is down.
 
@@ -221,7 +234,13 @@ Troubleshooting
 
 **`Generated statime.toml failed 'statime validate'`.** The running config is left unchanged. The validation error is printed above the message. This most likely means a newer Statime alpha changed the config format again; please open an issue with the output.
 
-**Health check `CRITICAL` and no more restarts.** After three consecutive failed checks the script stops restarting statime. Investigate with `journalctl -u statime`, then delete `/var/lib/statime-installer/restart_counter`.
+**Health check `CRITICAL` and no more restarts.** After three consecutive failed checks the script stops restarting statime. Investigate with `journalctl -u statime`, then delete `/var/lib/statime-installer/restart_counter` (an unreadable counter file counts as 0).
+
+**`statime failed to start on the new configuration`.** The new `statime.toml` passed validation but statime wouldn't start with it. The previous config was put back and statime restarted on it; check `journalctl -u statime` for the reason.
+
+**`/etc/hosts has an unmatched ... marker`.** A `# BEGIN`/`# END` marker line was deleted or duplicated by hand, so the script leaves `/etc/hosts` alone rather than guess. Remove the stray marker (and any old pins after it), then run `--update-config`. Firewalla also restores `/etc/hosts` at reboot.
+
+**`apt-get.sh not found; refusing to change packages`.** The script only changes packages through `/home/pi/firewalla/scripts/apt-get.sh`; plain `apt-get` changes wouldn't survive a reboot on a Firewalla.
 
 **Temporarily disable interception:**
 
@@ -237,7 +256,7 @@ Rollback (Emergency Revert)
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_statime.sh --rollback
 
-Without needing internet access, this stops and disables statime, removes its unit override, intercept rules (including any leftover `NTPD_RS_INTERCEPT` chain), hosts block and apt pin, unmasks the competing services, restarts `systemd-timesyncd`, and renames this script to `install_and_enforce_statime.sh.disabled` so it doesn't run at the next boot. statime stays installed but stopped.
+Without needing internet access, and in this order, this renames this script in `post_main.d` (and any other copy of it there) to `*.disabled` so Firewalla stops running it, removes the intercept rules (including any leftover `NTPD_RS_INTERCEPT` chain) *before* statime stops so LAN clients are never redirected to a stopped server, stops and disables statime and removes the override this script added (other drop-ins are kept), removes the hosts block and apt pin, unmasks the competing services, and restarts `systemd-timesyncd`. Every step is tried even if an earlier one fails; if any fails, the rollback ends with an error naming those steps. statime stays installed but stopped.
 
 ### Going back to ntpd-rs instead
 
@@ -253,10 +272,12 @@ Without needing internet access, this stops and disables statime, removes its un
 ### Uninstall statime completely
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_statime.sh --rollback
-    sudo /home/pi/firewalla/scripts/apt-get.sh purge -y statime
-    sudo rm -f /home/pi/.firewalla/config/statime-installed-url
+    sudo FIREWALLA_HOME=/home/pi/firewalla /home/pi/firewalla/scripts/apt-get.sh purge -y statime
+    sudo rm -f /home/pi/.firewalla/config/statime-installed-url \
+               /home/pi/.firewalla/config/statime-parked-ntpd-rs-hooks \
+               /log/statime-installer.log /log/statime-installer.log.1
     sudo rm -rf /var/lib/statime-installer
-    # Optionally: sudo rm /home/pi/.firewalla/config/statime.env
+    # Optionally: sudo rm /home/pi/.firewalla/config/statime.env /home/pi/.firewalla/config/statime.env.bak-*
 
 * * *
 
@@ -264,8 +285,10 @@ Development
 -----------
 
     shellcheck -x install_and_enforce_statime.sh
-    tests/run-tests.sh        # unit tests: parsing, env migration, statime.toml, asset names/checksums
-    tests/run-flow-tests.sh   # default-run flows with stubbed apt/systemctl/iptables
+    tests/run-tests.sh        # unit tests: parsing, env migration, statime.toml, asset names/checksums,
+                              # safe writes, hosts markers, --fix edits, apt-get.sh-only, rollback
+    tests/run-flow-tests.sh   # default-run flows with stubbed apt/systemctl/iptables, incl. failed and
+                              # interrupted switch-overs, pending restarts and config restore
 
 The tests source the installer (it only runs `main` when executed) and redirect every path into a temp dir, so they change nothing on the host. `tests/check_statime_toml.py` checks the generated `statime.toml` against the Statime 2.0.0-alpha.20261204 configuration reference. On a Firewalla, `statime validate` remains the real authority. `statime.env` must equal `--print-default-env` (CI enforces this). After changing the template in the script, regenerate it with:
 
