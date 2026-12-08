@@ -239,8 +239,15 @@ EOF
 assert_eq "legacy ntpd-rs block stripped" $'127.0.0.1 localhost\n::1 ip6-localhost' \
     "$(strip_marked_block "${T}/hosts" "$LEGACY_HOSTS_BEGIN" "$LEGACY_HOSTS_END")"
 printf '1.1.1.1 a\n# BEGIN STATIME HOSTS\n2.2.2.2 b\n' > "${T}/hosts-open"
-assert_eq "unterminated block is kept, not truncated" "$(cat "${T}/hosts-open")" \
-    "$(strip_marked_block "${T}/hosts-open" "$HOSTS_BEGIN" "$HOSTS_END")"
+assert_false "unterminated block is refused (caller leaves the file alone)" \
+    strip_marked_block "${T}/hosts-open" "$HOSTS_BEGIN" "$HOSTS_END"
+printf 'a\n# END STATIME HOSTS\nb\n' > "${T}/hosts-end"
+assert_false "END without BEGIN is refused" strip_marked_block "${T}/hosts-end" "$HOSTS_BEGIN" "$HOSTS_END"
+printf '# BEGIN STATIME HOSTS\nx\n# BEGIN STATIME HOSTS\ny\n# END STATIME HOSTS\n' > "${T}/hosts-nest"
+assert_false "nested BEGIN is refused" strip_marked_block "${T}/hosts-nest" "$HOSTS_BEGIN" "$HOSTS_END"
+printf 'a\n# BEGIN STATIME HOSTS\nx\n# END STATIME HOSTS\nb\n# BEGIN STATIME HOSTS\ny\n# END STATIME HOSTS\nc\n' > "${T}/hosts-two"
+assert_eq "two well-formed blocks are both removed" $'a\nb\nc' \
+    "$(strip_marked_block "${T}/hosts-two" "$HOSTS_BEGIN" "$HOSTS_END")"
 
 echo "== --verify-sources --fix rewriting"
 cat > "${T}/fix.env" <<'EOF'
@@ -267,6 +274,222 @@ assert_eq "stale IP replaced, dead entries commented, pools untouched" \
 STATIME_NTS_POOLS=(
   \"srv.sectime.org.:4\"
 )" "$(cat "${T}/fix.env.out")"
+
+# ─── Boundary hardening (atomic writes, strict parsing, interrupted runs) ───
+STATE_DIR="${T}/state"
+PENDING_RESTART_FILE="${STATE_DIR}/restart_pending"
+RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
+LOCK_FILE="${STATE_DIR}/installer.lock"
+LEGACY_STATE_DIR="${T}/no-legacy-state"
+HOSTS_FILE="${T}/etc/hosts"
+INSTALLED_URL_FILE="${CONFIG_HOME}/statime-installed-url"
+mkdir -p "$STATE_DIR" "${T}/etc"
+ensure_work_dir
+
+echo "== IP validation"
+for a in 1.2.3.4 255.255.255.255 ::1 :: 2001:db8::1 fd12:3456:789a::1 2001:0db8:0000:0000:0000:ff00:0042:8329; do
+    assert_true "is_ip accepts $a" is_ip "$a"
+done
+for a in 999.1.1.1 1.2.3 1.2.3.4.5 1:::2 2001:db8::1::2 12345::1 :1:2:3:4:5:6:7 1:2:3:4:5:6:7 abc ""; do
+    assert_false "is_ip rejects '$a'" is_ip "$a"
+done
+assert_false "server with out-of-range IPv4 pin" parse_server_entry "a.example.org:999.1.1.1"
+
+echo "== write_if_changed is atomic"
+printf 'old\n' > "${T}/etc/target"
+ino="$(stat -c %i "${T}/etc/target")"
+printf 'new\n' > "${T}/src"
+write_if_changed "${T}/etc/target" "${T}/src" 640
+assert_eq "content replaced" "new" "$(cat "${T}/etc/target")"
+assert_eq "mode applied" "640" "$(stat -c %a "${T}/etc/target")"
+assert_true "replaced by rename (new inode)" test "$(stat -c %i "${T}/etc/target")" != "$ino"
+assert_eq "no temp files left" "" "$(find "${T}/etc" -name '.target.*')"
+mkdir -p "${T}/real"; printf 'x\n' > "${T}/real/f"; ln -s "${T}/real/f" "${T}/etc/link"
+write_if_changed "${T}/etc/link" "${T}/src" 644
+assert_true "symlink kept" test -L "${T}/etc/link"
+assert_eq "symlink target updated" "new" "$(cat "${T}/real/f")"
+assert_false "missing source fails" write_if_changed "${T}/etc/target" "${T}/nope" 644
+assert_eq "target untouched after failure" "new" "$(cat "${T}/etc/target")"
+printf 'other\n' > "${T}/src2"
+rm -f "$PENDING_RESTART_FILE"
+MARK_RESTART=1; write_if_changed "${T}/etc/target" "${T}/src2" 644; MARK_RESTART=0
+assert_true "MARK_RESTART=1 records a pending restart" test -e "$PENDING_RESTART_FILE"
+
+echo "== /etc/hosts with a stray marker"
+STATIME_NTS_SERVERS=("time.cloudflare.com:162.159.200.1")
+printf '127.0.0.1 localhost\n# BEGIN STATIME HOSTS\n1.1.1.1 stale\n10.0.0.5 nas\n' > "$HOSTS_FILE"
+before="$(cat "$HOSTS_FILE")"
+apply_hosts_block 2>/dev/null; apply_hosts_block 2>/dev/null
+assert_eq "orphan BEGIN: file left untouched over two runs (used to lose lines on run 2)" "$before" "$(cat "$HOSTS_FILE")"
+printf '127.0.0.1 localhost\n10.0.0.5 nas\n' > "$HOSTS_FILE"
+apply_hosts_block 2>/dev/null
+before="$(cat "$HOSTS_FILE")"
+apply_hosts_block 2>/dev/null
+assert_eq "well-formed block: second run is a no-op" "$before" "$(cat "$HOSTS_FILE")"
+assert_true "other hosts lines kept" grep -qx '10.0.0.5 nas' "$HOSTS_FILE"
+
+echo "== env file input checks"
+ENV_FILE="${CONFIG_HOME}/statime.env"
+write_env() { printf 'STATIME_NTS_SERVERS=(\n%s\n)\nSTATIME_NTS_POOLS=(\n%s\n)\n' "$1" "${2:-}" > "$ENV_FILE"; }
+write_env '  "a.example.org:1.1.1.1"
+  "a.example.org:2.2.2.2"'
+( load_env ) 2>/dev/null && fail "duplicate server hostname is refused" || pass "duplicate server hostname is refused"
+write_env '' '  "srv.sectime.org.:4"
+  "srv.sectime.org:2"'
+( load_env ) 2>/dev/null && fail "duplicate pool is refused" || pass "duplicate pool is refused"
+write_env '  "a.example.org:1.1.1.1"'
+sed -i 's/$/\r/' "$ENV_FILE"
+( load_env ) 2>/dev/null && fail "CRLF env file is refused" || pass "CRLF env file is refused"
+write_env '  "a.example.org:1.1.1.1"'
+mv "$ENV_FILE" "${T}/real.env"; ln -s "${T}/real.env" "$ENV_FILE"
+( load_env 2>/dev/null; [ "$ENV_FILE" = "${T}/real.env" ] ) \
+    && pass "symlinked env file resolved to its target" || fail "symlinked env file resolved to its target"
+rm -f "$ENV_FILE" "${T}/real.env"
+
+echo "== migration tolerates CRLF and duplicates"
+printf 'NTPD_RS_NTS_SERVERS=(\r\n  "a.example.org:1.1.1.1"\r\n  "a.example.org:2.2.2.2"\r\n  "b.example.org"\r\n)\r\nNTPD_RS_NTS_POOLS=(\r\n  "srv.sectime.org.:4"\r\n  "srv.sectime.org:2"\r\n)\r\n' > "${T}/crlf-ntpd-rs.env"
+read_legacy_env "${T}/crlf-ntpd-rs.env" 2>/dev/null
+assert_eq "CRLF stripped, duplicate server dropped" "a.example.org:1.1.1.1 b.example.org" "${ENV_OUT_SERVERS[*]}"
+assert_eq "duplicate pool dropped" "srv.sectime.org.:4" "${ENV_OUT_POOLS[*]}"
+
+echo "== --fix edits"
+today="$(date +%F)"
+run_fix() {
+    ( load_env 2>/dev/null
+      VERIFY_USABLE=1; VERIFY_ACTIONS=("$@")
+      apply_source_fixes 2>/dev/null
+      echo "${FIX_CHANGED}:${FIX_RC}" ) || echo "died"
+}
+printf 'STATIME_NTS_SERVERS=("a.example.org:1.1.1.1" "b.example.org:2.2.2.2")\nSTATIME_NTS_POOLS=()\n' > "$ENV_FILE"
+assert_eq "one-line array: fix applied" "1:0" "$(run_fix "disable|a.example.org|1.1.1.1|dead")"
+assert_eq "one-line array: still sources, only the dead entry removed (used to drop both)" \
+    "Sb.example.org:2.2.2.2" "$(env_file_entries "$ENV_FILE")"
+assert_true "one-line array: removed entry recorded in a comment" grep -q '# "a.example.org:1.1.1.1" disabled' "$ENV_FILE"
+assert_true "backup written" compgen -G "${ENV_FILE}.bak-*"
+printf 'STATIME_NTS_POOLS=(\n  "pool.example.org:2:nosrv"\n)\nSTATIME_NTS_SERVERS=(\n  "keep.example.org:1.1.1.1"\n  "pool.example.org"\n)\n' > "$ENV_FILE"
+run_fix "disable|pool.example.org||dead" >/dev/null
+assert_eq "pool with a server's name untouched" "Ppool.example.org:2:nosrv" "$(env_file_entries "$ENV_FILE" | grep '^P')"
+assert_eq "server with that name disabled" "Skeep.example.org:1.1.1.1" "$(env_file_entries "$ENV_FILE" | grep '^S')"
+printf 'X="c.example.org:3.3.3.3"\nSTATIME_NTS_SERVERS=(\n  "$X"\n  "d.example.org:4.4.4.4"\n)\n' > "$ENV_FILE"
+before="$(cat "$ENV_FILE")"
+assert_eq "unmatched entry: nothing changed, exit 3" "0:3" "$(run_fix "disable|c.example.org|3.3.3.3|dead")"
+assert_eq "unmatched entry: file unchanged" "$before" "$(cat "$ENV_FILE")"
+write_env '  "a.example.org:1.1.1.1"
+  "b.example.org:2.2.2.2"'
+run_fix 'disable|a.example.org|1.1.1.1|odd \n reason' >/dev/null
+assert_true "reason with a backslash written verbatim" grep -qF 'odd \n reason' "$ENV_FILE"
+rm -f "$ENV_FILE" "${ENV_FILE}".bak-*
+
+echo "== restart counter"
+printf 'garbage' > "$RESTART_COUNTER_FILE"
+assert_eq "garbled counter reads as 0" "0" "$(restart_counter get)"
+restart_counter increment; restart_counter increment
+assert_eq "increments" "2" "$(restart_counter get)"
+rm -f "$RESTART_COUNTER_FILE"
+
+echo "== install record"
+(
+    statime_installed() { return 0; }
+    installed_version() { echo "2.0.0~alpha.20261204-1"; }
+    url="https://example.org/statime.deb"
+    rm -f "$INSTALLED_URL_FILE"
+    installed_from_url "$url" && echo bad1
+    printf '%s\n' "$url" > "$INSTALLED_URL_FILE"
+    installed_from_url "$url" || echo bad2
+    record_installed "$url" "2.0.0~alpha.20261204-1" 2>/dev/null
+    installed_from_url "$url" || echo bad3
+    installed_version() { echo "2.0.0~alpha.20261113-1"; }
+    installed_from_url "$url" && echo bad4
+    true
+) > "${T}/marker.out"
+assert_eq "install record: none / old one-line / two-line / version changed by hand" "" "$(cat "${T}/marker.out")"
+
+echo "== truncated package"
+if command -v dpkg-deb >/dev/null; then
+    pkg="${T}/pkg"; deb="${T}/statime_2.0.0-1_amd64.deb"
+    mkdir -p "${pkg}/DEBIAN" "${pkg}/usr/share/doc/statime"
+    printf 'Package: statime\nVersion: 2.0.0-1\nArchitecture: all\nMaintainer: t <t@example.org>\nDescription: t\n' > "${pkg}/DEBIAN/control"
+    head -c 200000 /dev/urandom > "${pkg}/usr/share/doc/statime/blob"
+    dpkg-deb -Zgzip --root-owner-group --build "$pkg" "$deb" >/dev/null 2>&1
+    STATIME_DEB_SHA256=""
+    assert_true "intact package passes (custom URL)" verify_package "$deb" "https://example.org/x.deb"
+    truncate -s 100000 "$deb"
+    assert_false "truncated package is refused" verify_package "$deb" "https://example.org/x.deb"
+fi
+
+echo "== package changes only through Firewalla's apt-get.sh"
+(
+    APT_GET_WRAPPER="${T}/apt-get.sh"
+    unset FIREWALLA_HOME
+    run_apt install -y x 2>/dev/null && echo "ran without wrapper"
+    printf '#!/bin/bash\necho "home=${FIREWALLA_HOME} args=$*"\n' > "$APT_GET_WRAPPER"
+    chmod +x "$APT_GET_WRAPPER"
+    run_apt install -y x
+) > "${T}/apt.out"
+assert_eq "no plain apt-get fallback; FIREWALLA_HOME passed although sudo cleared it" \
+    "home=/home/pi/firewalla args=install -y x" "$(cat "${T}/apt.out")"
+(
+    SYSTEMCTL=true
+    APT_PIN_FILE="${T}/etc/pin"
+    pkg_present() { [ "$1" = "chrony" ]; }
+    run_apt() { echo "$*" >> "${T}/apt-calls"; case " $* " in *" -s "*) cat "${T}/sim" ;; esac; }
+    printf 'Purg chrony [4.2]\nRemv firewalla-thing [1.0]\n' > "${T}/sim"
+    neutralize_conflicts 2>/dev/null
+    printf 'Purg chrony:amd64 [4.2]\n' > "${T}/sim"
+    neutralize_conflicts 2>/dev/null
+)
+assert_eq "purge dry-run through the wrapper; skipped when it would remove more; run otherwise" \
+    $'-nu -s purge chrony\n-nu -s purge chrony\n-nu purge -y chrony' "$(cat "${T}/apt-calls")"
+
+echo "== intercept chain fallback"
+(
+    rec_ipt() { echo "ipt $*" >> "${T}/ipt-calls"; return 0; }
+    failing_restore() { cat >/dev/null; return 1; }
+    fill_nat_chain rec_ipt failing_restore "-i br0 -p udp --dport 123 -j REDIRECT --to-ports 123" 2>/dev/null
+)
+assert_eq "restore failure falls back to flush + append, with the lock wait" \
+    "ipt -w 30 -t nat -N STATIME_INTERCEPT
+ipt -w 30 -t nat -F STATIME_INTERCEPT
+ipt -w 30 -t nat -A STATIME_INTERCEPT -i br0 -p udp --dport 123 -j REDIRECT --to-ports 123" "$(cat "${T}/ipt-calls")"
+
+echo "== rollback"
+(
+    ROOT="${T}/rb"; mkdir -p "$ROOT/post" "$ROOT/systemd/statime.service.d" "$ROOT/etc"
+    POST_MAIN_DIR="$ROOT/post"; SYSTEMD_DIR="$ROOT/systemd"; HOSTS_FILE="$ROOT/etc/hosts"
+    APT_PIN_FILE="$ROOT/etc/pin"; PARKED_HOOKS_FILE="$ROOT/parked"
+    SCRIPT_PATH="$POST_MAIN_DIR/$CANONICAL_NAME"; SCRIPT_NAME="$CANONICAL_NAME"
+    printf 'x\n' > "$SCRIPT_PATH"
+    printf 'ntpd\n' > "$POST_MAIN_DIR/install_and_enforce_ntpd-rs.sh.disabled"
+    printf 'ours\n' > "$SYSTEMD_DIR/statime.service.d/override.conf"
+    printf 'users\n' > "$SYSTEMD_DIR/statime.service.d/local.conf"
+    printf 'pin\n' > "$APT_PIN_FILE"
+    printf '127.0.0.1 localhost\n# BEGIN STATIME HOSTS\n1.1.1.1 x\n# END STATIME HOSTS\n' > "$HOSTS_FILE"
+    SYSTEMCTL=fake_sc; fake_sc() { echo "$*" >> "$ROOT/sc"; [ "$1" != is-active ] && [ "$1" != cat ]; }
+    remove_intercept_rules() { echo rules >> "$ROOT/order"; }
+    run_apt() { :; }
+    ( mode_rollback ) 2>/dev/null || echo "rollback failed"
+    [ -e "${SCRIPT_PATH}.disabled" ] || echo "hook not disabled"
+    [ -e "$POST_MAIN_DIR/install_and_enforce_ntpd-rs.sh.disabled" ] || echo "ntpd-rs hook touched"
+    [ ! -e "$SYSTEMD_DIR/statime.service.d/override.conf" ] || echo "override left"
+    [ -e "$SYSTEMD_DIR/statime.service.d/local.conf" ] || echo "user drop-in deleted"
+    [ ! -e "$APT_PIN_FILE" ] || echo "pin left"
+    [ "$(cat "$HOSTS_FILE")" = "127.0.0.1 localhost" ] || echo "hosts block left"
+    grep -q 'enable --now systemd-timesyncd' "$ROOT/sc" || echo "timesyncd not enabled"
+    # A failing step must not stop the later ones, and must fail the rollback.
+    printf '# BEGIN STATIME HOSTS\nunterminated\n' > "$HOSTS_FILE"; printf 'pin\n' > "$APT_PIN_FILE"
+    ( mode_rollback ) 2>/dev/null && echo "failing step not reported"
+    [ ! -e "$APT_PIN_FILE" ] || echo "later steps skipped"
+    true
+) > "${T}/rb.out"
+assert_eq "rollback: hook disabled, rules first, own drop-in only, every step tried, failures reported" "" "$(cat "${T}/rb.out")"
+
+echo "== queued run after rollback"
+(
+    SCRIPT_PATH="${T}/gone.sh"
+    ( acquire_lock enforce 2>/dev/null; echo "continued" )
+    ( acquire_lock rollback 2>/dev/null; echo "rollback continued" )
+) > "${T}/lock.out"
+assert_eq "queued run exits when its script was disabled; rollback still runs" "rollback continued" "$(cat "${T}/lock.out")"
 
 echo
 echo "Passed: ${PASS}  Failed: ${FAIL}"
