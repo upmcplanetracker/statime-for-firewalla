@@ -297,3 +297,7 @@ The tests source the installer (it only runs `main` when executed) and redirect 
 See `plan.md` for the design and `tasks.md` for what's left.
 
 License: MIT (see `LICENSE`).
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
