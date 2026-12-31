@@ -11,26 +11,29 @@ upstream) as a single `post_main.d` script that handles every starting state:
 | Neither installed                        | **Fresh install**: write a default `statime.env` if none exists, install statime, enforce |
 | statime installed                        | **Maintain**: upgrade if the configured version changed, re-apply config, enforce intercept, health-check |
 
-## Upstream facts this is built on (checked 2026-12-06)
+## Upstream facts this is built on (checked 2026-12-31, 2.0.0-beta.20261224)
 
-- Rename happens in `pendulum-project/ntpd-rs` branch `release/2.0.0-alpha.20261204`
-  (CHANGELOG: "Breaking - Renamed to Statime"). Still released from the ntpd-rs repo.
-- Package `statime`; binaries `/usr/bin/statime-daemon`, `/usr/bin/statime`
-  (`status`, `validate`, `list`, `force-sync`), `/usr/bin/statime-metrics`.
+- Repository and releases: `trifectatechfoundation/statime` (the old
+  `pendulum-project/ntpd-rs` address redirects there).
+- Package `statime` (needs libc6 >= 2.34); binaries `/usr/bin/statime` and
+  `/usr/bin/statime-metrics`. The daemon is `statime run`; `statime-daemon` and
+  `statime list` of the alpha are gone. CLI: `status`, `validate`,
+  `source list|add|remove`, `server list`, `force-sync`.
+- `statime status` prints `NTP Stratum:` (the alpha: `Stratum:`) and no sources.
 - Config `/etc/statime/statime.toml`; unit `statime.service` (Type=notify,
   Restart=no, RuntimeDirectory=statime, User=statime); observe socket
   `/var/run/statime/observe`.
 - Package `Provides/Conflicts/Replaces: time-daemon`, same as ntpd-rs 1.x, so apt
   can swap them in one transaction.
-- Config format: `[[source]] type = "ntp" | "ntp-pool"`, `nts = true`,
-  `enable-srv-resolution`, `count`; `[[server]] type = "ntp"`, `listen`.
+- Config format: `[[source]] type = "ntp" | "ntp-pool"`, `nts` (mandatory since
+  the beta), `enable-srv-resolution`, `count`; `[[server]] type = "ntp"`,
+  `listen`. `minimum-agreeing-sources` is min(3, sources) by default.
+- `[hardening] seccomp` is documented but not in the released binaries
+  ("unknown field"), so it is not used.
+- First poll interval is 64 s (16 s in the alpha): about 200 s to the first sync.
 - Release assets: GitHub rewrites `~` to `.` in asset names
-  (`statime_2.0.0.alpha.X-1_amd64.deb`), while `SHA256SUMS` lists the real
-  name (`statime_2.0.0~alpha.X-1_amd64.deb`).
-- **As of 2026-12-06 the 2.0.0-alpha.20261204 release is NOT published yet**
-  (branch exists, no tag/assets). The script must therefore fail safe: if the
-  statime package can't be fetched, an existing ntpd-rs setup is left
-  untouched and keeps running.
+  (`statime_2.0.0.beta.X-1_amd64.deb`), while `SHA256SUMS` lists the real
+  name (`statime_2.0.0~beta.X-1_amd64.deb`).
 
 ## Design decisions
 
@@ -86,7 +89,37 @@ switch-over specifics:
 14. Timeouts on downloads and `statime` CLI; locks held only while changing
     things; queued runs exit after a rollback; log rotation.
 
+## Parity with ntpd-rs-nts-for-firewalla 2.4.1 (2026-12-31, 0.1.0)
+
+`ntpd-rs-nts-for-firewalla` is the canonical script; everything that is not about
+Statime or the switch-over follows it function by function, so later fixes there
+can be carried over with a rename and a diff.
+
+15. **Carried over**: fail-open intercept (only while the daemon runs), sandbox
+    drop-in, intercept exemptions, fixed IPv6 address, `--refresh`, scheduled
+    check with alerts, `--self-update`, JSON interface (`--status`, `--validate`,
+    `--install-env`), `--lock-wait`, `--version`, env file read in a child shell,
+    backup rotation, and the later boundary fixes (package under `/log`, retries
+    without `apt-get update`, DNS and clock failures not taken for dead servers).
+16. **Statime version follows the script**: `STATIME_VERSION=""` installs
+    `DEFAULT_STATIME_VERSION`, so 2.0 final arrives by raising that constant (or by
+    naming `2.0.0` in the env file, without a new script).
+17. **Preflight**: the new package's own `statime validate` must accept the
+    configuration before apt is called. A changed format then postpones the
+    switch-over or upgrade instead of breaking the running time service.
+18. **Switch-over takes along** what 2.4.1 added: exemptions, IPv6 setting, prefix
+    and address record, scheduled check, alert settings; and removes its sandbox
+    drop-in and state files. Nothing on the box changes before statime is installed.
+19. **Self-update differs from the canonical script in two places**: this repo uses
+    git's SHA-256 object format (64-digit file checksums), and all its releases are
+    pre-releases, which GitHub's `releases/latest` leaves out.
+20. **CI** runs the real ntpd-rs 1.9.0 -> Statime swap under systemd on Ubuntu 22.04
+    (`tests/service-smoke.sh`); this replaces the Python schema check.
+
 ## Out of scope
 
 - Building statime from source on the Firewalla.
 - Changing clock-steering thresholds (statime defaults are used).
+- PTP / CSPTP: Statime supports them, this script configures NTS and NTP only.
+- Changing sources at run time (`control-path`, `statime source add`): later, with
+  firewalla-nts-top support once Statime 2.0 is stable.

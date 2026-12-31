@@ -8,34 +8,71 @@ on:
 permissions:
   contents: read
 
+# No "uses:" in here, and the checkouts are plain git: this repository uses Git's SHA-256 object
+# format, which actions/checkout cannot fetch ("couldn't find remote ref <sha256>"). GITHUB_REF is
+# refs/pull/N/merge for pull requests and refs/heads/<branch> for pushes.
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    runs-on: ubuntu-24.04
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      # This repository uses Git's SHA-256 object format, which
-      # actions/checkout cannot fetch ("couldn't find remote ref <sha256>"),
-      # so check out with plain git. GITHUB_REF is refs/pull/N/merge for pull
-      # requests and refs/heads/<branch> for pushes.
-      - name: Checkout (SHA-256 repository)
+      - name: Check out
         run: |
+          git config --global --add safe.directory "$PWD"
           git init -q --object-format=sha256 .
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
-          git fetch -q --no-tags --depth=1 origin "${GITHUB_REF}"
+          git fetch -q --no-tags --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
           git checkout -q FETCH_HEAD
-          git log -1 --oneline
+      - run: shellcheck --severity=style ./*.sh tests/*.sh
+      - name: The env file shipped in the repo is the script's own
+        run: ./install_and_enforce_statime.sh --print-default-env | diff - statime.env
 
-      # Pinned: the runner image's apt shellcheck is older and uses different
-      # check codes (e.g. SC2317 instead of SC2329) than the directives here.
-      - name: ShellCheck
+  # 22.04 is Firewalla's base. Containers, because the tests change the nat table.
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+      options: --privileged   # iptables tests; the container has its own network namespace
+    steps:
+      - name: Install git and what a Firewalla has
+        run: >-
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends
+          iptables iproute2 jq openssl dnsutils procps git ca-certificates
+      - name: Check out
         run: |
-          pip install --user --quiet shellcheck-py==0.11.0.1
-          export PATH="$HOME/.local/bin:$PATH"
-          shellcheck --version
-          shellcheck -x install_and_enforce_statime.sh
-          shellcheck tests/*.sh
-
+          git config --global --add safe.directory "$PWD"
+          git init -q --object-format=sha256 .
+          git fetch -q --no-tags --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
       - name: Unit tests
-        run: tests/run-tests.sh
+        run: |
+          set -o pipefail
+          bash tests/run-tests.sh | tee /tmp/out
+          # The intercept tests skip themselves when iptables is unusable; here that is a failure.
+          grep -q ', 0 skipped$' /tmp/out
+        shell: bash
+      - name: Flow tests (switch-over, fresh install, maintenance, upgrades)
+        run: bash tests/run-flow-tests.sh
 
-      - name: Flow tests (switch-over, fresh install, maintenance)
-        run: tests/run-flow-tests.sh
+  # The real daemon under the real systemd of Firewalla's base release.
+  service:
+    name: Statime in its sandbox
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q --object-format=sha256 .
+          git fetch -q --no-tags --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+      - run: sudo tests/service-smoke.sh --modify-this-system

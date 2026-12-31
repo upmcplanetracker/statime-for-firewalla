@@ -19,5 +19,13 @@
 - [x] Boundary hardening (plan.md items 8-14): apt-get.sh-only package changes, atomic writes,
       restart tracking, config restore, parked hooks, strict parsing, safe `--fix`, atomic
       intercept chain, best-effort rollback, timeouts, lock scope; tests for each
-- [ ] On the Firewalla, once upstream publishes 2.0.0-alpha.20261204: run interactively, check `statime status`, intercept rules, reboot test
-- [ ] Fill in `STATIME_DEB_SHA256` reference hashes in `statime.env` comments after the release is published
+- [x] Update to Statime 2.0.0-beta.20261224 and the new upstream repository
+- [x] Parity with ntpd-rs-nts-for-firewalla 2.4.1 (plan.md items 15-19); tests ported
+- [x] Real-daemon smoke test in CI
+- [x] `STATIME_DEB_SHA256` reference hashes in `statime.env` comments
+- [x] Short README, everything else in docs/CONFIGURATION.md; beta / not extensively tested warning
+- [ ] On the Firewalla: run interactively, check `statime status`, `statime source list`, intercept
+      rules, `--rollback` and the way back to ntpd-rs, reboot test
+- [ ] When Statime 2.0 is final: raise `DEFAULT_STATIME_VERSION`, refresh the hashes and the fixture,
+      drop the beta warnings
+- [ ] Then: Statime support in firewalla-nts-top
