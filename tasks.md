@@ -22,6 +22,7 @@
 - [x] Update to Statime 2.0.0-beta.20261224 and the new upstream repository
 - [x] Parity with ntpd-rs-nts-for-firewalla 2.4.1 (plan.md items 15-19); tests ported
 - [x] Real-daemon smoke test in CI
+- [x] `NOTIFY_NAME` in alerts (0.2.0, as in ntpd-rs-nts-for-firewalla 2.5.0); tests
 - [x] `STATIME_DEB_SHA256` reference hashes in `statime.env` comments
 - [x] Short README, everything else in docs/CONFIGURATION.md; beta / not extensively tested warning
 - [ ] On the Firewalla: run interactively, check `statime status`, `statime source list`, intercept
