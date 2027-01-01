@@ -121,5 +121,5 @@ can be carried over with a rename and a diff.
 - Building statime from source on the Firewalla.
 - Changing clock-steering thresholds (statime defaults are used).
 - PTP / CSPTP: Statime supports them, this script configures NTS and NTP only.
-- Changing sources at run time (`control-path`, `statime source add`): later, with
-  firewalla-nts-top support once Statime 2.0 is stable.
+- Changing sources at run time (`control-path`, `statime source add`): later,
+  once Statime 2.0 is stable.

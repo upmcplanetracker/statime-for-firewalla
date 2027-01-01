@@ -113,7 +113,7 @@ To check that ntpd-rs is gone:
     ls /home/pi/.firewalla/config/post_main.d/   # install_and_enforce_ntpd-rs.sh.disabled
     sudo iptables -t nat -L NTPD_RS_INTERCEPT -n # "No chain/target/match by that name"
 
-[firewalla-nts-top](https://github.com/upmcplanetracker/firewalla-nts-top) works with the ntpd-rs script and **does not support Statime yet**.
+[firewalla-nts-top](https://github.com/upmcplanetracker/firewalla-nts-top) works with this script and the ntpd-rs one from v1.4.0. It notices the switch by itself, so there is nothing to change in it. Save or discard unsaved changes there before you switch.
 
 * * *
 
@@ -595,7 +595,7 @@ This regenerates the `/etc/hosts` block, `statime.toml` and the intercept rules 
 
 ## Machine Interface (`--status`, `--validate`, `--install-env`)
 
-For tools that manage the box over SSH. The output has the same shape as that of the ntpd-rs script, so that [firewalla-nts-top](https://github.com/upmcplanetracker/firewalla-nts-top) can support Statime later; it **doesn't yet**. Output is JSON on stdout; log lines stay on stderr. You don't need any of this for normal use.
+For tools that manage the box over SSH. The output has the same shape as that of the ntpd-rs script, so that [firewalla-nts-top](https://github.com/upmcplanetracker/firewalla-nts-top) (v1.4.0 or newer) works with both. Output is JSON on stdout; log lines stay on stderr. You don't need any of this for normal use.
 
 | Command | What it does |
 |---------|--------------|

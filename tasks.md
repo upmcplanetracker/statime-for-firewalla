@@ -29,4 +29,4 @@
       rules, `--rollback` and the way back to ntpd-rs, reboot test
 - [ ] When Statime 2.0 is final: raise `DEFAULT_STATIME_VERSION`, refresh the hashes and the fixture,
       drop the beta warnings
-- [ ] Then: Statime support in firewalla-nts-top
+- [x] Statime support in firewalla-nts-top (its v1.4.0)
